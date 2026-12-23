@@ -734,7 +734,10 @@ it('keeps deferred fragment-argument coercion inside the owning deferred stage',
         variables: { x: 2 },
       }),
     ),
-  ).toEqual([{ data: { a: 1, b: 2 } }]);
+  ).toEqual([
+    { data: { a: 1 }, pending: [{ id: '0', path: [] }], hasNext: true },
+    { incremental: [{ id: '0', data: { b: 2 } }], completed: [{ id: '0' }], hasNext: false },
+  ]);
 });
 
 it('switches to operation variables for unparameterized spreads inside deferred fragment scopes', async () => {
@@ -1101,7 +1104,7 @@ it('isolates maxPending overflow defer coercion failures from rows that already 
   ]);
 });
 
-it('skips custom-scalar @defer hooks during selection inspection and coerces once on overlap fallback', async () => {
+it('skips custom-scalar @defer hooks during selection inspection and coerces once on overlap', async () => {
   const customSchema = profileSchemaFromSDL(
     parseSchema(`
       scalar Tag
@@ -1164,7 +1167,10 @@ it('skips custom-scalar @defer hooks during selection inspection and coerces onc
         validate: false,
       }),
     ),
-  ).toEqual([{ data: { a: 1, b: 2 } }]);
+  ).toEqual([
+    { data: { a: 1 }, pending: [{ id: '0', path: [] }], hasNext: true },
+    { incremental: [{ id: '0', data: { b: 2 } }], completed: [{ id: '0' }], hasNext: false },
+  ]);
   expect(coerceLiteral).toHaveBeenCalledTimes(1);
 
   const fragCustomSchema = profileSchemaFromSDL(
@@ -1200,7 +1206,10 @@ it('skips custom-scalar @defer hooks during selection inspection and coerces onc
         validate: false,
       }),
     ),
-  ).toEqual([{ data: { a: 1, b: 2 } }]);
+  ).toEqual([
+    { data: { a: 1 }, pending: [{ id: '0', path: [] }], hasNext: true },
+    { incremental: [{ id: '0', data: { b: 2 } }], completed: [{ id: '0' }], hasNext: false },
+  ]);
   expect(coerceLiteral).toHaveBeenCalledTimes(1);
 });
 
@@ -1555,7 +1564,10 @@ it('skips dead queued rows, reuses fragment coercion on built-in defer overlap, 
         scalars: new Map([['Tag', { coerceLiteral: onceTag }]]),
       }),
     ),
-  ).toEqual([{ data: { a: 1, b: 'x' } }]);
+  ).toEqual([
+    { data: { a: 1 }, pending: [{ id: '0', path: [] }], hasNext: true },
+    { incremental: [{ id: '0', data: { b: 'x' } }], completed: [{ id: '0' }], hasNext: false },
+  ]);
   expect(onceTag).toHaveBeenCalledTimes(1);
 
   const clock = vi.spyOn(performance, 'now').mockReturnValue(0);

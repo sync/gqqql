@@ -29,16 +29,17 @@ function timeoutWorkload(count: number, mode: typeof timeoutModes[number]) {
   const pending = Array.from({ length: mode === 'overlap' ? count * 2 : count },
     (_, i) => ({ id: String(i), path: ['rows', i % count] }));
   const initial = { data: { rows: rows.map(({ id }) => ({ id })) }, pending, hasNext: true };
-  const errors = (index: number) => [{
+  const errors = (index: number, name = field) => [{
     message: 'The GraphQL operation deadline was exceeded.',
     extensions: { code: 'OPERATION_TIMEOUT' },
-    path: ['rows', index, field],
+    path: ['rows', index, name],
   }];
   const completed = pending.map(({ id }, i) => (
     i >= count || mode === 'empty' ? { id } : { id, errors: errors(i) }
   ));
-  const terminal = mode === 'empty'
-    ? { hasNext: false, incremental: pending.map(({ id }, i) => ({ id, data: { b: null }, errors: errors(i) })), completed }
+  const nullable = mode === 'empty' ? pending : pending.slice(count);
+  const terminal = nullable.length
+    ? { hasNext: false, incremental: nullable.map(({ id }, i) => ({ id, data: { b: null }, errors: errors(i, 'b') })), completed }
     : { hasNext: false, completed };
   const updates = mode === 'ordinary'
     ? [{

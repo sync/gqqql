@@ -90,7 +90,10 @@
               "execute/collected": "@ref LLP 0009#executor"
             },
             "packages/execution/src/incremental.ts": {
-              "IncrementalDelivery.source/cursors": "@ref LLP 0010#execution-and-validation-decisions"
+              "IncrementalDelivery.source/cursors": "@ref LLP 0010#execution-and-validation-decisions",
+              "IncrementalDelivery.collectInline/byHosts": "@ref LLP 0010#overlapping-fragments",
+              "OverlapWork.parts": "@ref LLP 0010#overlapping-fragments",
+              "OverlapWork.waiting": "@ref LLP 0010#overlapping-fragments"
             },
             "packages/execution/src/plan.ts": {
               "emptyFragments": "@ref LLP 0005#reuse-and-retention"

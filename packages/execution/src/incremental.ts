@@ -4,8 +4,15 @@ import { formatError, type ErrorRecord, type ResponseError } from '@gqqql/errors
 import type { Object as ObjectType, Schema } from '@gqqql/schema/internal';
 import type { ArgumentCoercionPlan } from '@gqqql/values';
 import { builtinArguments, compileArgumentCoercion } from '@gqqql/values/internal';
-import { onAbort, StreamCancellation, type AbortSource } from './stream';
 import {
+  abortStageHolder,
+  onAbort,
+  StreamCancellation,
+  type AbortSource,
+  type StageSignalHolder,
+} from './stream';
+import {
+  commonAncestor,
   Engine,
   fieldErrorLimitError,
   isAlive,
@@ -15,6 +22,9 @@ import {
   type ListCursor,
   type Coercion,
   type Position,
+  type PathLink,
+  type StagePaths,
+  type Target,
 } from './engine';
 import { expansionBudget, isList, type ExpansionBudget } from './expansion';
 import type { ExecutionIntegrationOptions } from './integration';
@@ -23,12 +33,20 @@ import { RecipeScope } from './operation-recipe';
 import {
   collectIncrementalFields,
   guardedInputs,
+  indexAt,
   scopedVariables,
+  scopeFor,
   streamSuppressed,
   type CollectionStop,
   type DeferredSelection,
+  type DeferUsage,
+  type DeferUsages,
+  type KeyIndex,
+  type FragmentHosts,
   type FieldPlan,
   type OperationPlan,
+  type OverlapGroup,
+  type OverlapSelection,
   type SelectionScope,
 } from './plan';
 import {
@@ -59,6 +77,7 @@ import {
   type DeadlineOptions,
   ExecutionDeadline,
 } from './deadline';
+import { responseRecord } from './projector';
 import { FlushSchedule } from './turn';
 
 type Read = CursorStep;
@@ -107,20 +126,10 @@ export function normalizeIncrementalOptions(
   return { inline, maxPending, flushWindowMs };
 }
 
-export interface StageSignalHolder {
-  stageSignal?: StreamCancellation;
-  stageAborted?: boolean;
-}
-
-function abortStageHolder(holder: StageSignalHolder | undefined, reason?: unknown): void {
-  if (!holder) return;
-  holder.stageAborted = true;
-  holder.stageSignal?.abort(reason);
-}
-
 export interface StageCollector {
   firstWork?: Work;
   works?: Work[];
+  parts?: Map<OverlapGroup, OverlapPart<any>[]>;
   signalHolder?: StageSignalHolder;
   boundaryFailed?: ResponsePath;
   owner?: StreamWork<any>;
@@ -160,21 +169,11 @@ function streamPatch(
   return errors?.length ? { id, subPath: [start], items, errors } : { id, subPath: [start], items };
 }
 
-function isPrefix(prefix: ResponsePath, path: ResponsePath): boolean {
-  if (prefix.length > path.length) return false;
-  for (let i = 0; i < prefix.length; i++) {
-    if (prefix[i] !== path[i]) return false;
-  }
-  return true;
-}
-
 interface Work {
   readonly kind: 'defer' | 'stream';
   id: string;
-  queueOrder: number;
   readonly path: ResponsePath;
   readonly label: string | undefined;
-  readonly boundary: ResponsePath;
   readonly cursor?: ListCursor;
   inFlight: boolean;
   pruned: boolean;
@@ -184,17 +183,257 @@ interface Work {
   timeout(id: string): WorkResult;
 }
 
+// @ref LLP 0010#overlapping-fragments
+export interface FragmentScope {
+  readonly works: Map<DeferUsage, OverlapWork<any>>;
+  readonly outer: FragmentScope | undefined;
+}
+
+// @ref LLP 0010#overlapping-fragments
+export type KnownHosts = Map<OverlapWork<any>, OverlapWork<any> | undefined>;
+
+function fragmentFor(scope: FragmentScope | undefined, usage: DeferUsage): OverlapWork<any> {
+  for (let found = scope; found; found = found.outer) {
+    const work = found.works.get(usage);
+    if (!work) continue;
+    for (let passed = scope!; passed !== found; passed = passed.outer!) {
+      passed.works.set(usage, work);
+    }
+    return work;
+  }
+  throw new TypeError('Expected an active deferred fragment.');
+}
+
+export interface OverlapTarget {
+  readonly position: Position;
+  readonly source: unknown;
+  readonly fragments: FragmentScope | undefined;
+  data: Record<string, unknown>;
+}
+
+function timedOutFields(
+  fields: readonly FieldPlan[],
+  path: ResponsePath,
+  errors: ResponseError[],
+): Record<string, unknown> | null {
+  let data: Record<string, unknown> | null = Object.create(null);
+  for (const field of fields) {
+    errors.push(fieldTimeout([...path, field.responseKey]));
+    if (!field.nullable) data = null;
+    else if (data) data[field.responseKey] = null;
+  }
+  return data;
+}
+
+// @ref LLP 0010#overlapping-fragments
+function sortErrors(
+  errors: readonly ResponseError[],
+  depth: number,
+  paths: readonly ResponsePath[],
+): readonly ResponseError[][] {
+  const index: KeyIndex<ResponseError[]> = {};
+  const sorted = paths.map(path => (indexAt(index, path).value = []));
+  for (const error of errors) {
+    let found: KeyIndex<ResponseError[]> | undefined = index;
+    let target = index.value ?? sorted[0];
+    for (let i = depth; found && error.path && i < error.path.length; i++) {
+      found = found.after?.get(error.path[i]);
+      if (found?.value) target = found.value;
+    }
+    target.push(error);
+  }
+  return sorted;
+}
+
+// @ref LLP 0010#overlapping-fragments
+class OverlapPart<Context> implements StageCollector {
+  firstWork?: Work;
+  works?: Work[];
+  parts?: Map<OverlapGroup, OverlapPart<Context>[]>;
+  signalHolder?: StageSignalHolder;
+  boundaryFailed?: ResponsePath;
+  readonly targets: OverlapTarget[] = [];
+  result?: ExecutionResult;
+  published = false;
+  begun = false;
+  inFlight = false;
+  private liveTargets = 0;
+  private engine?: Engine<Context>;
+
+  constructor(
+    private readonly delivery: IncrementalDelivery<Context>,
+    readonly group: OverlapGroup,
+    readonly type: ObjectType,
+    public owners: readonly OverlapWork<Context>[],
+    public paths: StagePaths,
+  ) {}
+
+  begin(): void {
+    this.begun = true;
+    for (const owner of this.owners) owner.waiting.delete(this);
+    const { paths, targets } = this;
+    const position = commonAncestor(targets.map(target => target.position));
+    const link = paths.linkTo(position);
+    this.engine = this.delivery.createEngine(undefined, undefined, this, link);
+    const outcome = this.engine.runOverlap(this.group, this.targets, position);
+    if (pending(outcome)) this.delivery.trackPart(this, outcome);
+    else this.settle(outcome);
+  }
+
+  settle(result: ExecutionResult): void {
+    this.engine = undefined;
+    if (this.result || !this.needed()) {
+      this.delivery.discardStage(this);
+      return;
+    }
+    this.result = result;
+    if (hasTimeout(result)) this.delivery.deadlineWon = true;
+    if (result.data === null) this.delivery.discardStage(this);
+    else this.delivery.adoptParts(this);
+    for (const owner of this.owners) owner.settlePart(this);
+  }
+
+  needed(): boolean {
+    return this.owners.some(owner => !owner.dead);
+  }
+
+  claim(): void {
+    this.liveTargets++;
+    for (const owner of this.owners) if (!owner.dead) (owner.claims ??= new Set()).add(this);
+  }
+
+  loseTarget(): void {
+    if (!--this.liveTargets) this.unclaim();
+  }
+
+  unclaim(): void {
+    for (const owner of this.owners) owner.unclaim(this);
+  }
+
+  release(): void {
+    if (this.published || this.needed()) return;
+
+    this.delivery.finishPart(this);
+    this.cancel();
+    this.detach();
+  }
+
+  private cancel(): void {
+    const engine = this.engine;
+    this.engine = undefined;
+    abortStageHolder(this.signalHolder, this.delivery.deadlineReason());
+    engine?.cancelStage();
+    this.delivery.discardStage(this);
+  }
+
+  timedOut(): ExecutionResult {
+    this.cancel();
+    const errors: ResponseError[] = [];
+    let live = !this.group.failure;
+    for (const target of this.targets) {
+      const path = this.paths.of(target.position);
+      if (this.group.failure) errors.push(fieldTimeout(path));
+      const data = timedOutFields(this.group.fields, path, errors);
+      if (data) target.data = data;
+      else live = false;
+    }
+
+    return (this.result = { data: live ? {} : null, errors });
+  }
+
+  publish(id: string, depth: number, patches: IncrementalPatch[]): void {
+    this.published = true;
+    this.unclaim();
+    const errors = this.result!.errors;
+    const paths = this.targets.map(target => this.paths.beneath(depth, target.position));
+    const errorsAt = errors && paths.length > 1 ? sortErrors(errors, depth, paths) : [errors];
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i];
+      const { data } = this.targets[i];
+      const own = errorsAt[i];
+      patches.push({
+        id,
+        ...(path.length ? { subPath: path } : {}),
+        data,
+        ...(own?.length ? { errors: own } : {}),
+      });
+    }
+
+    for (const owner of this.owners) owner.publishPart(this);
+    this.detach();
+  }
+
+  private detach(): void {
+    this.targets.length = 0;
+    this.owners = [];
+    this.paths = undefined!;
+  }
+}
+
+interface ClaimedPosition {
+  readonly parts: OverlapPart<any>[];
+  readonly beneath: Position[];
+}
+
+// @ref LLP 0010#overlapping-fragments
+export class OverlapClaims {
+  private added: { position: Position; part: OverlapPart<any> }[] = [];
+  private nulled: Position[] = [];
+  private byPosition?: Map<Position, ClaimedPosition>;
+
+  add(position: Position, part: OverlapPart<any>): void {
+    part.claim();
+    this.added.push({ position, part });
+  }
+
+  markNulled(position: Position): void {
+    this.nulled.push(position);
+  }
+
+  reclaim(): void {
+    const known = (this.byPosition ??= new Map());
+    for (const { position, part } of this.added) {
+      let claimed = known.get(position);
+      if (!claimed) {
+        known.set(position, (claimed = { parts: [], beneath: [] }));
+        let child = position;
+        while (child.parent && !known.has(child.parent)) {
+          known.set(child.parent, { parts: [], beneath: [child] });
+          child = child.parent;
+        }
+        if (child.parent) known.get(child.parent)!.beneath.push(child);
+      }
+      claimed.parts.push(part);
+    }
+
+    const waiting = this.nulled;
+    this.added = [];
+    this.nulled = [];
+    for (let next = waiting.pop(); next; next = waiting.pop()) {
+      const claimed = known.get(next);
+      if (!claimed) continue;
+      known.delete(next);
+      for (const part of claimed.parts) part.loseTarget();
+      for (const position of claimed.beneath) waiting.push(position);
+    }
+  }
+}
+
+interface StagedSelection extends DeferredSelection {
+  readonly fields?: readonly FieldPlan[];
+  readonly failure?: OverlapGroup['failure'];
+}
+
 class DeferWork<Context> implements Work, StageCollector {
   readonly kind = 'defer';
   id = '';
-  queueOrder = 0;
   inFlight = false;
   pruned = false;
-  stagedIndexed = false;
   settled = false;
   result?: ExecutionResult;
   firstWork?: Work;
   works?: Work[];
+  parts?: Map<OverlapGroup, OverlapPart<Context>[]>;
   signalHolder?: StageSignalHolder;
   boundaryFailed?: ResponsePath;
   readonly cursor = undefined;
@@ -204,15 +443,15 @@ class DeferWork<Context> implements Work, StageCollector {
     private readonly delivery: IncrementalDelivery<Context>,
     readonly path: ResponsePath,
     readonly label: string | undefined,
-    private readonly selection: DeferredSelection,
+    private readonly selection: StagedSelection,
     private readonly type: ObjectType,
     private readonly value: unknown,
-    private readonly position: Position,
+    private readonly position: Position | undefined,
     readonly boundary: ResponsePath,
   ) {}
 
   alive(): boolean {
-    return isAlive(this.position);
+    return !this.position || isAlive(this.position);
   }
 
   isSettledComplete(): boolean {
@@ -242,22 +481,169 @@ class DeferWork<Context> implements Work, StageCollector {
   }
 
   timeout(id: string): WorkResult {
-    const fields = this.delivery.collect(this.selection.scope, this.type).fields;
-    const errors = fields.map(field => fieldTimeout([...this.path, field.responseKey]));
-    if (fields.some(field => !field.nullable)) {
-      return { complete: true, errors, invalidate: this.boundary };
-    }
+    const {
+      scope,
+      failure,
+      fields = this.delivery.collect(scope, this.type).fields,
+    } = this.selection;
+    if (failure) throw failure;
+    const errors: ResponseError[] = [];
+    const data = timedOutFields(fields, this.path, errors);
+    return data
+      ? { complete: true, patch: { id, data, errors } }
+      : { complete: true, errors, invalidate: this.boundary };
+  }
 
-    const data: Record<string, unknown> = Object.create(null);
-    for (const field of fields) data[field.responseKey] = null;
-    return { complete: true, patch: { id, data, errors } };
+  discard(): void {
+    this.delivery.discardStage(this);
   }
 }
+
+// @ref LLP 0010#overlapping-fragments
+class OverlapWork<Context> implements Work {
+  readonly kind = 'defer';
+  id = '';
+  inFlight = false;
+  pruned = false;
+  settled = false;
+  result?: ExecutionResult;
+  readonly cursor = undefined;
+  readonly parts = new Set<OverlapPart<Context>>();
+  readonly waiting = new Set<OverlapPart<Context>>();
+  children: OverlapWork<Context>[] = [];
+  dead = false;
+  private started = false;
+  private unsettledParts = 0;
+  private failedPath?: ResponsePath;
+  reserved = false;
+  claims?: Set<OverlapPart<Context>>;
+
+  constructor(
+    private readonly delivery: IncrementalDelivery<Context>,
+    private readonly depth: number,
+    readonly usage: DeferUsage,
+    readonly label: string | undefined,
+    readonly parent: OverlapWork<Context> | undefined,
+  ) {}
+
+  unclaim(part: OverlapPart<Context>): void {
+    if (this.claims?.delete(part) && !this.claims.size && !this.id) {
+      this.delivery.releaseFragment(this);
+    }
+  }
+
+  get path(): ResponsePath {
+    if (this.failedPath) return this.failedPath;
+    const [{ paths, targets }] = this.parts;
+    return paths.of(targets[0].position).slice(0, this.depth);
+  }
+
+  alive(): boolean {
+    return !this.dead;
+  }
+
+  isSettledComplete(): boolean {
+    return this.settled;
+  }
+
+  addPart(part: OverlapPart<Context>): void {
+    if (this.dead) return;
+    this.parts.add(part);
+    if (!part.begun) this.waiting.add(part);
+    this.unsettledParts++;
+    if (this.started) this.delivery.queueLaunch(this);
+  }
+
+  publishPart(part: OverlapPart<Context>): void {
+    this.parts.delete(part);
+  }
+
+  settlePart(part: OverlapPart<Context>): void {
+    if (this.dead || this.result) return;
+    this.unsettledParts--;
+    if (part.result!.data === null) {
+      if (!this.id) this.failedPath = this.path;
+      this.result = part.result;
+      this.discard();
+    }
+    this.settle();
+  }
+
+  settle(): void {
+    if (!this.id || (!this.result && this.unsettledParts)) return;
+    this.result ??= this.collectResult();
+    this.delivery.settleOverlap(this);
+  }
+
+  launch(): void {
+    this.started = true;
+    for (const part of this.waiting) {
+      if (!this.delivery.canBeginPart(this)) return;
+      part.begin();
+    }
+  }
+
+  private collectResult(): ExecutionResult {
+    const results = Array.from(this.parts, part => part.result ?? part.timedOut());
+    const failed = results.filter(result => result.data === null);
+    const errors = (failed.length ? failed : results).flatMap(result => result.errors ?? []);
+    const data = failed.length ? null : {};
+    return errors.length ? { data, errors } : { data };
+  }
+
+  takeChildren(): OverlapWork<Context>[] {
+    const { children } = this;
+    this.children = [];
+    return children;
+  }
+
+  forgetResult(): void {
+    this.result = undefined;
+    this.failedPath = undefined;
+  }
+
+  discard(): void {
+    const discarded: OverlapWork<Context>[] = [this];
+    for (const work of discarded) {
+      if (work.dead) continue;
+      work.dead = true;
+      for (const child of work.children) {
+        this.delivery.releaseFragment(child);
+        child.forgetResult();
+        discarded.push(child);
+      }
+
+      for (const part of work.parts) part.release();
+      work.parts.clear();
+      work.waiting.clear();
+      work.claims = undefined;
+    }
+  }
+
+  cancelStage(): void {
+    this.discard();
+  }
+
+  timeout(): WorkResult {
+    return { complete: true, errors: [fieldTimeout(this.path)] };
+  }
+
+  timedOut(): ExecutionResult {
+    return this.collectResult();
+  }
+
+  publish(patches: IncrementalPatch[]): OverlapPart<Context>[] {
+    const parts = [...this.parts];
+    for (const part of parts) part.publish(this.id, this.depth, patches);
+    return parts;
+  }
+}
+
+type FragmentWork<Context> = DeferWork<Context> | OverlapWork<Context>;
 
 class StreamWork<Context> implements Work {
   readonly kind = 'stream';
   id = '';
-  queueOrder = 0;
   inFlight = false;
   queued = false;
   index: number;
@@ -267,11 +653,9 @@ class StreamWork<Context> implements Work {
   bufferedStages?: StageCollector[];
   bufferedComplete = false;
   bufferedTerminalErrors?: readonly ResponseError[];
-  bufferedInvalidate?: ResponsePath;
+  bufferedFailure = false;
   bufferedTimedOut = false;
   pruned = false;
-  streamIndexed = false;
-  stagedIndexed = false;
   private selfFailed = false;
   timedOut = false;
   pendingRead?: PromiseLike<Read>;
@@ -337,25 +721,19 @@ class StreamWork<Context> implements Work {
     this.discardBufferedStages();
   }
 
-  discardBufferedStages(indexed = true): void {
+  discardBufferedStages(): void {
     const stages = this.bufferedStages;
     if (!stages) return;
     this.bufferedStages = undefined;
-    if (indexed) this.delivery.deleteStaged(this);
-    for (let i = 0; i < stages.length; i++) this.delivery.discardStage(stages[i], false);
+    for (let i = 0; i < stages.length; i++) this.delivery.discardStage(stages[i]);
   }
 
   cancelOuterCursor(boundary: ResponsePath): void {
-    this.discardBufferedStages();
+    const stages = this.bufferedStages;
+    if (stages) this.bufferedStages = stages.filter(stage => this.delivery.keepOverlap(stage));
     if (this.selfFailed) return;
     this.selfFailed = true;
-    this.delivery.deleteStream(this);
     this.delivery.release(this.cursor, true, boundary);
-  }
-
-  private failSelf(boundary: ResponsePath): void {
-    this.cancelOuterCursor(boundary);
-    this.delivery.onStreamFailed(boundary, this);
   }
 
   canReadMore(): boolean {
@@ -381,14 +759,11 @@ class StreamWork<Context> implements Work {
     this.bufferedItems.push(value);
     this.index++;
     if (errors?.length) (this.bufferedErrors ??= []).push(...errors);
-    if (stage?.firstWork || stage?.signalHolder) {
-      if (!this.bufferedStages) {
-        this.bufferedStages = [stage];
-        this.delivery.addStaged(this);
-      } else {
-        this.bufferedStages.push(stage);
-      }
-    }
+    if (stage) this.bufferStage(stage);
+  }
+
+  private bufferStage(stage: StageCollector): void {
+    if (stage.firstWork || stage.signalHolder) (this.bufferedStages ??= []).push(stage);
   }
 
   private recordSourceFailure(cause: unknown): void {
@@ -404,7 +779,7 @@ class StreamWork<Context> implements Work {
       this.bufferedTerminalErrors = [this.delivery.limitError!];
       return;
     }
-    this.bufferedInvalidate = this.boundary;
+    this.bufferedFailure = true;
     this.bufferedTerminalErrors = [
       formatError({
         message: message(cause),
@@ -413,7 +788,7 @@ class StreamWork<Context> implements Work {
         cause,
       }),
     ];
-    this.failSelf(this.boundary);
+    this.cancelOuterCursor(this.boundary);
   }
 
   private applySingleResult(result: ExecutionResult, stage: StageCollector): boolean {
@@ -434,9 +809,9 @@ class StreamWork<Context> implements Work {
       this.delivery.discardStage(stage);
       this.bufferedComplete = true;
       this.bufferedTerminalErrors = errors;
-      this.bufferedInvalidate = this.boundary;
+      this.bufferedFailure = true;
       this.bufferedTimedOut = timedOut;
-      if (!timedOut) this.failSelf(this.boundary);
+      if (!timedOut) this.cancelOuterCursor(this.boundary);
       return true;
     }
     this.pushItem(data.item, errors, stage);
@@ -508,20 +883,20 @@ class StreamWork<Context> implements Work {
           }
         }
       }
-      this.delivery.discardStage(stage);
       if (failedAt > 0) {
         if (this.bufferedItems.length === 0) this.bufferedStart = batchStart;
         for (let i = 0; i < failedAt; i++) this.bufferedItems.push(items[i]);
         if (patchErrors?.length) (this.bufferedErrors ??= []).push(...patchErrors);
-      }
+        if (this.delivery.keepOverlap(stage)) this.bufferStage(stage);
+      } else this.delivery.discardStage(stage);
       this.clearPendingRead();
       this.index = cutoff;
       this.bufferedComplete = true;
       this.bufferedTerminalErrors = terminalErrors;
-      this.bufferedInvalidate = this.boundary;
+      this.bufferedFailure = true;
       this.bufferedTimedOut = timedOut;
       if (timedOut) this.timedOut = true;
-      else this.failSelf(this.boundary);
+      else this.cancelOuterCursor(this.boundary);
       return;
     }
 
@@ -529,14 +904,7 @@ class StreamWork<Context> implements Work {
     if (this.bufferedItems.length === 0) this.bufferedStart = batchStart;
     for (let i = 0; i < items.length; i++) this.bufferedItems.push(items[i]);
     if (result.errors?.length) (this.bufferedErrors ??= []).push(...result.errors);
-    if (stage.firstWork || stage.signalHolder) {
-      if (!this.bufferedStages) {
-        this.bufferedStages = [stage];
-        this.delivery.addStaged(this);
-      } else {
-        this.bufferedStages.push(stage);
-      }
-    }
+    this.bufferStage(stage);
     this.index = batchStart + items.length;
 
     if (timedOut) {
@@ -847,7 +1215,7 @@ class StreamWork<Context> implements Work {
     const engine = this.delivery.createEngine(this.path, this.boundary, stage);
     this.inFlightStage = stage;
     if (hasSourceError && sourceError !== deadlineExceeded && !deadline?.expired()) {
-      this.delivery.onBoundaryFailed(this.boundary, stage);
+      this.delivery.onItemsFailed(this.boundary, stage);
     }
     let run: PromiseOrValue<{
       readonly items: unknown[];
@@ -887,7 +1255,7 @@ class StreamWork<Context> implements Work {
     const stages = this.bufferedStages;
     const complete = this.bufferedComplete;
     const terminalErrors = this.bufferedTerminalErrors;
-    const invalidate = this.bufferedInvalidate;
+    const failed = this.bufferedFailure;
     const timedOut = this.bufferedTimedOut;
 
     this.queued = false;
@@ -895,13 +1263,12 @@ class StreamWork<Context> implements Work {
     this.bufferedItems = [];
     this.bufferedErrors = undefined;
     this.bufferedStages = undefined;
-    if (stages) this.delivery.deleteStaged(this);
     this.bufferedComplete = false;
     this.bufferedTerminalErrors = undefined;
-    this.bufferedInvalidate = undefined;
+    this.bufferedFailure = false;
     this.bufferedTimedOut = false;
 
-    return { start, items, errors, stages, complete, terminalErrors, invalidate, timedOut };
+    return { start, items, errors, stages, complete, terminalErrors, failed, timedOut };
   }
 
   discardBuffered(): void {
@@ -911,7 +1278,7 @@ class StreamWork<Context> implements Work {
     this.bufferedErrors = undefined;
     this.bufferedComplete = false;
     this.bufferedTerminalErrors = undefined;
-    this.bufferedInvalidate = undefined;
+    this.bufferedFailure = false;
     this.bufferedTimedOut = false;
     this.clearPendingRead();
     this.discardBufferedStages();
@@ -967,126 +1334,7 @@ class IncrementalIterator<Context> implements AsyncIterableIterator<IncrementalP
 
 const end = { done: true, value: undefined } as const;
 
-function byPath(prefix: ResponsePath, path: ResponsePath): boolean {
-  return prefix.length <= path.length && prefix.every((key, index) => path[index] === key);
-}
-
 type Invalidations = true | Map<string | number, Invalidations>;
-
-interface PathIndexNode<T> {
-  works?: Set<T>;
-  children?: Map<string | number, PathIndexNode<T>>;
-}
-
-function addPathIndexed<T extends { readonly path: ResponsePath }>(
-  root: PathIndexNode<T>,
-  work: T,
-): void {
-  let node = root;
-  const { path } = work;
-  for (let i = 0; i < path.length; i++) {
-    const key = path[i];
-    const children = (node.children ??= new Map());
-    let next = children.get(key);
-    if (!next) children.set(key, (next = {}));
-    node = next;
-  }
-
-  (node.works ??= new Set()).add(work);
-}
-
-function deletePathIndexed<T extends { readonly path: ResponsePath }>(
-  root: PathIndexNode<T> | undefined,
-  work: T,
-): PathIndexNode<T> | undefined {
-  if (!root) return undefined;
-
-  const { path } = work;
-  const trail: PathIndexNode<T>[] = [root];
-  let node = root;
-  for (let i = 0; i < path.length; i++) {
-    const next = node.children?.get(path[i]);
-    if (!next) return root;
-    trail.push(next);
-    node = next;
-  }
-
-  if (!node.works?.delete(work)) return root;
-  if (!node.works.size) node.works = undefined;
-
-  for (let i = path.length - 1; i >= 0; i--) {
-    const child = trail[i + 1];
-    if (child.works || child.children?.size) break;
-    const parent = trail[i];
-    parent.children!.delete(path[i]);
-    if (!parent.children!.size) parent.children = undefined;
-  }
-
-  return root.works || root.children ? root : undefined;
-}
-
-function visitPathNode<T>(
-  node: PathIndexNode<T>,
-  stack: PathIndexNode<T>[],
-  source: unknown,
-  matched: T[] | undefined,
-  kept: T[] | undefined,
-  skip?: (work: T) => boolean,
-): { matched: T[] | undefined; kept: T[] | undefined } {
-  if (node.works) {
-    for (const work of node.works) {
-      if (work === source || skip?.(work)) (kept ??= []).push(work);
-      else (matched ??= []).push(work);
-    }
-  }
-  if (node.children) {
-    for (const child of node.children.values()) stack.push(child);
-  }
-  return { matched, kept };
-}
-
-function takePathUnder<T extends { readonly path: ResponsePath }>(
-  root: PathIndexNode<T> | undefined,
-  boundary: ResponsePath,
-  source: unknown,
-  skip?: (work: T) => boolean,
-): { readonly root: PathIndexNode<T> | undefined; readonly matched: T[] | undefined } {
-  if (!root) return { root: undefined, matched: undefined };
-
-  const trail: PathIndexNode<T>[] = [root];
-  let node = root;
-  for (let i = 0; i < boundary.length; i++) {
-    const next = node.children?.get(boundary[i]);
-    if (!next) return { root, matched: undefined };
-    trail.push(next);
-    node = next;
-  }
-
-  let matched: T[] | undefined;
-  let kept: T[] | undefined;
-  const stack: PathIndexNode<T>[] = [node];
-  while (stack.length) {
-    ({ matched, kept } = visitPathNode(stack.pop()!, stack, source, matched, kept, skip));
-  }
-
-  if (!matched) return { root, matched: undefined };
-
-  node.works = undefined;
-  node.children = undefined;
-  if (kept) {
-    for (let i = 0; i < kept.length; i++) addPathIndexed(root, kept[i]);
-  } else {
-    for (let i = boundary.length - 1; i >= 0; i--) {
-      const child = trail[i + 1];
-      if (child.works || child.children?.size) break;
-      const parent = trail[i];
-      parent.children!.delete(boundary[i]);
-      if (!parent.children!.size) parent.children = undefined;
-    }
-  }
-
-  return { root: root.works || root.children ? root : undefined, matched };
-}
 
 function invalidatePath(root: Invalidations | undefined, path: ResponsePath): Invalidations {
   if (!path.length || root === true) return true;
@@ -1142,25 +1390,21 @@ export class IncrementalDelivery<Context> implements StageCollector {
   readonly expansion: ExpansionBudget | undefined;
   firstWork?: Work;
   works?: Work[];
-  private singleDefer?: DeferWork<Context>;
-  private workById?: Map<string, DeferWork<Context> | StreamWork<Context>>;
-  private settled?: (DeferWork<Context> | StreamWork<Context> | undefined)[];
+  parts?: Map<OverlapGroup, OverlapPart<Context>[]>;
+  private singleDefer?: FragmentWork<Context>;
+  private workById?: Map<string, FragmentWork<Context> | StreamWork<Context>>;
+  private settled?: (FragmentWork<Context> | StreamWork<Context> | undefined)[];
   private settledHead = 0;
   private inFlightCount = 0;
-  private activeWork?: Set<DeferWork<Context> | StreamWork<Context>>;
-  private stagedIndex?: PathIndexNode<DeferWork<Context> | StreamWork<Context>>;
-  private streamIndex?: PathIndexNode<StreamWork<Context>>;
+  private launching?: Set<OverlapWork<Context>>;
+  private activeWork?: Set<FragmentWork<Context> | StreamWork<Context>>;
   private activeSources?: Set<ListCursor>;
   private sourcesByBoundary?: Map<SourceScope, Set<ListCursor>>;
   private directivePlans?: WeakMap<Directive, ArgumentCoercionPlan>;
   private streamStop?: () => CollectionStop;
   private collection?: RequestFields;
   private nextId = 0;
-  private queueSeq = 0;
   private reservedPending = 0;
-  private unsettledDefers?: Set<DeferWork<Context>>;
-  private hasSettledInvalidation = false;
-  private hasActiveInvalidation = false;
   private started = false;
   private asyncActivity = false;
   private lookaheadArmed = false;
@@ -1173,6 +1417,9 @@ export class IncrementalDelivery<Context> implements StageCollector {
   private flushTimer?: FlushSchedule;
   private lookaheadTimer?: FlushSchedule;
   readonly boundedPending: boolean;
+  private nulledClaims?: Set<OverlapClaims>;
+  private usages?: DeferUsages;
+  private inlined?: WeakMap<OverlapSelection, Map<string, Selection>>;
   private readonly maxPending: number;
   private readonly flushWindowMs: number | undefined;
   private readonly onParentAbort: (() => void) | undefined;
@@ -1229,15 +1476,69 @@ export class IncrementalDelivery<Context> implements StageCollector {
     this.fatalError = undefined;
   }
 
-  reservePending(): boolean {
+  reservePending(count = 1): boolean {
     if (!this.boundedPending) return true;
-    if (this.reservedPending >= this.maxPending) return false;
-    this.reservedPending++;
+    if (this.reservedPending + count > this.maxPending) this.reclaimFragments();
+    if (this.reservedPending + count > this.maxPending) return false;
+    this.reservedPending += count;
     return true;
   }
 
   releasePending(): void {
     if (this.reservedPending > 0) this.reservedPending--;
+  }
+
+  releaseFragment(work: OverlapWork<Context>): void {
+    if (work.reserved) this.releasePending();
+    work.reserved = false;
+  }
+
+  nullClaims(claims: OverlapClaims, boundary: Position): void {
+    claims.markNulled(boundary);
+    (this.nulledClaims ??= new Set()).add(claims);
+  }
+
+  dropClaims(claims: OverlapClaims): void {
+    this.nulledClaims?.delete(claims);
+  }
+
+  private reclaimFragments(): void {
+    if (!this.nulledClaims) return;
+    for (const claims of this.nulledClaims) claims.reclaim();
+    this.nulledClaims.clear();
+  }
+
+  private reserveFragments(owners: readonly (readonly OverlapWork<Context>[])[]): boolean {
+    if (!this.boundedPending) return true;
+
+    const unreserved = () => new Set(owners.flat().filter(work => !work.reserved && !work.dead));
+    let claims = unreserved();
+    if (this.reservedPending + claims.size > this.maxPending) {
+      this.reclaimFragments();
+      claims = unreserved();
+    }
+    if (!this.reservePending(claims.size)) return false;
+    for (const work of claims) work.reserved = true;
+
+    return true;
+  }
+
+  hostsOf(
+    { enclosing }: OverlapSelection,
+    visible: FragmentScope | undefined,
+    known: KnownHosts,
+  ): FragmentHosts {
+    const hosts = new Map<DeferUsage, DeferUsage | undefined>();
+    for (const usage of enclosing) {
+      const work = fragmentFor(visible, usage);
+      let host: OverlapWork<Context> | undefined = work;
+      while (host && !host.reserved && !host.dead && !known.has(host)) host = host.parent;
+      const found: OverlapWork<Context> | undefined =
+        host && known.has(host) ? known.get(host) : host;
+      for (let passed = work; passed !== host; passed = passed.parent!) known.set(passed, found);
+      hosts.set(usage, found?.usage);
+    }
+    return hosts;
   }
 
   requestFields(): RequestFields {
@@ -1263,7 +1564,12 @@ export class IncrementalDelivery<Context> implements StageCollector {
       if (fields) return { fields, deferred: noDeferred };
     }
     const cached = this.collection?.partitionFor(scope, type);
-    if (cached && (cached.deferred.length === 0 || this.canReuseDeferred())) return cached;
+    if (
+      cached &&
+      (cached.overlap ? !this.deadlineWon : cached.deferred.length === 0 || this.canReuseDeferred())
+    ) {
+      return cached;
+    }
 
     let halted = false;
     const checkStop = (pollClock = true): CollectionStop => {
@@ -1277,8 +1583,57 @@ export class IncrementalDelivery<Context> implements StageCollector {
       if (reason !== undefined) halted = true;
       return reason;
     };
-    const selection = collectIncrementalFields(this.plan, scope, type, this.variables, checkStop);
-    if (!initial && !halted) this.requestFields().storePartition(scope, type, selection);
+    const selection = collectIncrementalFields(
+      this.plan,
+      scope,
+      type,
+      this.variables,
+      checkStop,
+      false,
+      undefined,
+      undefined,
+      (this.usages ??= {}),
+    );
+    if ((!initial || selection.overlap) && !halted) {
+      this.requestFields().storePartition(scope, type, selection);
+    }
+    return selection;
+  }
+
+  collectInline(
+    scope: SelectionScope,
+    type: ObjectType,
+    overlap: OverlapSelection,
+    hosts: FragmentHosts,
+    key: string,
+    stopped: (pollClock?: boolean) => CollectionStop,
+  ): Selection {
+    const known = this.inlined?.get(overlap)?.get(key);
+    if (known && !this.deadlineWon) return known;
+
+    let halted = false;
+    const checkStop = (pollClock?: boolean): CollectionStop => {
+      const reason = stopped(pollClock);
+      if (reason !== undefined) halted = true;
+      return reason;
+    };
+    const selection = collectIncrementalFields(
+      this.plan,
+      scope,
+      type,
+      this.variables,
+      checkStop,
+      true,
+      overlap.coerced,
+      hosts,
+    );
+    if (!halted) {
+      const inlined = (this.inlined ??= new WeakMap());
+      let byHosts = inlined.get(overlap);
+      if (!byHosts) inlined.set(overlap, (byHosts = new Map()));
+      byHosts.set(key, selection);
+    }
+
     return selection;
   }
 
@@ -1307,6 +1662,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
     basePath?: ResponsePath,
     boundary?: ResponsePath,
     stage?: StageCollector,
+    origin?: PathLink,
   ): Engine<Context> {
     return new Engine(
       this.plan,
@@ -1320,6 +1676,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
       basePath,
       boundary,
       stage,
+      origin,
     );
   }
 
@@ -1503,6 +1860,93 @@ export class IncrementalDelivery<Context> implements StageCollector {
     stagePushWork(stage, work);
   }
 
+  // @ref LLP 0010#overlapping-fragments
+  deferOverlap(
+    { usages, groups }: OverlapSelection,
+    type: ObjectType,
+    record: Target,
+    visible: FragmentScope | undefined,
+    origin: Engine<Context>,
+    stage: StageCollector,
+  ): FragmentScope | undefined | false {
+    const { position, source } = record;
+    let fragments = visible;
+    if (usages.length) {
+      const works = new Map<DeferUsage, OverlapWork<Context>>();
+      fragments = { works, outer: visible };
+      const depth = origin.paths.depth + position.depth;
+      for (const { usage, label } of usages) {
+        const parent = usage.parent && fragmentFor(fragments, usage.parent);
+        const work = new OverlapWork<Context>(this, depth, usage, label, parent);
+        works.set(usage, work);
+        work.dead = parent !== undefined && parent.dead;
+      }
+    }
+    const grouped = groups.map(group => group.usages.map(usage => fragmentFor(fragments, usage)));
+    if (!this.reserveFragments(grouped)) return false;
+
+    for (const { usage } of usages) {
+      const work = fragmentFor(fragments, usage);
+      if (!work.parent) stagePushWork(stage, work);
+      else if (!work.dead) work.parent.children.push(work);
+    }
+
+    const staged: Map<OverlapGroup, OverlapPart<Context>[]> = (stage.parts ??= new Map());
+    for (const [index, group] of groups.entries()) {
+      const owners = grouped[index];
+      let parts = staged.get(group);
+      if (!parts) staged.set(group, (parts = []));
+      let part = parts[parts.length - 1];
+      if (!part || part.owners.some((owner, index) => owner !== owners[index])) {
+        parts.push((part = new OverlapPart(this, group, type, owners, origin.paths)));
+      }
+      part.targets.push({ position, source, fragments, data: responseRecord(false) });
+      if (this.boundedPending) (origin.claims ??= new OverlapClaims()).add(position, part);
+    }
+
+    return fragments;
+  }
+
+  adoptParts(stage: StageCollector): void {
+    const staged = stage.parts;
+    if (!staged) return;
+    stage.parts = undefined;
+    for (const parts of staged.values()) {
+      for (const part of parts) {
+        if (part.targets.length) for (const owner of part.owners) owner.addPart(part);
+      }
+    }
+  }
+
+  private announceFragment(
+    work: OverlapWork<Context>,
+    target?: PendingResult[],
+  ): PendingResult[] | undefined {
+    let announced = target;
+    const waiting = [work];
+    for (let next = waiting.pop(); next; next = waiting.pop()) {
+      if (next.result || next.parts.size) {
+        (announced ??= []).push(this.register(next));
+      } else {
+        this.releaseFragment(next);
+        const children = next.takeChildren();
+        for (let i = children.length - 1; i >= 0; i--) waiting.push(children[i]);
+      }
+    }
+    return announced;
+  }
+
+  private announceOverlap(
+    work: OverlapWork<Context>,
+    parts: readonly OverlapPart<Context>[],
+    target?: PendingResult[],
+  ): PendingResult[] | undefined {
+    let announced = target;
+    for (const part of parts) announced = this.announceStage(part, announced);
+    for (const child of work.takeChildren()) announced = this.announceFragment(child, announced);
+    return announced;
+  }
+
   stream(
     field: FieldPlan,
     type: TypeRef,
@@ -1525,79 +1969,83 @@ export class IncrementalDelivery<Context> implements StageCollector {
     stagePushWork(stage, work);
   }
 
+  releaseWork(work: Work): void {
+    if (work instanceof OverlapWork) {
+      this.releaseFragment(work);
+      work.discard();
+    } else if (this.boundedPending) this.releasePending();
+  }
+
   discardStagedWork(work: Work, markDead = true, boundaryPath?: ResponsePath): void {
-    if (this.boundedPending) this.releasePending();
+    this.releaseWork(work);
     if (work.cursor) this.release(work.cursor, true, boundaryPath, markDead);
   }
 
-  addStaged(work: DeferWork<Context> | StreamWork<Context>): void {
-    if (work.stagedIndexed) return;
-    work.stagedIndexed = true;
-    addPathIndexed((this.stagedIndex ??= {}), work);
-  }
-
-  deleteStaged(work: DeferWork<Context> | StreamWork<Context>): void {
-    if (!work.stagedIndexed) return;
-    work.stagedIndexed = false;
-    this.stagedIndex = deletePathIndexed(this.stagedIndex, work);
-  }
-
-  deleteStream(work: StreamWork<Context>): void {
-    if (!work.streamIndexed) return;
-    work.streamIndexed = false;
-    this.streamIndex = deletePathIndexed(this.streamIndex, work);
-  }
-
-  discardStage(stage: StageCollector | undefined, indexed = true): void {
+  discardStage(stage: StageCollector | undefined): void {
     if (!stage) return;
     abortStageHolder(stage.signalHolder, this.deadlineReason());
     stage.signalHolder = undefined;
-    if (indexed && 'kind' in stage) this.deleteStaged(stage as DeferWork<Context>);
+    stage.parts = undefined;
     this.discardStageWorks(stage);
   }
 
-  private get work(): Map<string, DeferWork<Context> | StreamWork<Context>> {
+  // @ref LLP 0010#overlapping-fragments
+  keepOverlap(
+    stage: StageCollector,
+    discard: () => void = () => this.discardStage(stage),
+  ): boolean {
+    const { parts } = stage;
+    let kept: OverlapWork<Context>[] | undefined;
+    if (parts) {
+      const others: Work[] = [];
+      for (const work of [stage.firstWork, ...(stage.works ?? [])]) {
+        if (work instanceof OverlapWork) (kept ??= []).push(work);
+        else if (work) others.push(work);
+      }
+      stage.firstWork = others.shift();
+      stage.works = others;
+    }
+    discard();
+    if (!kept) return false;
+
+    stage.parts = parts;
+    stage.firstWork = kept.shift();
+    stage.works = kept;
+    return true;
+  }
+
+  private get work(): Map<string, FragmentWork<Context> | StreamWork<Context>> {
     if (this.workById) return this.workById;
     const index = (this.workById = new Map());
     const first = this.singleDefer;
     if (first) {
       this.singleDefer = undefined;
       index.set(first.id, first);
-      if (!first.settled) this.unsettledDefers = new Set<DeferWork<Context>>().add(first);
     }
     return index;
   }
 
-  private register(work: DeferWork<Context> | StreamWork<Context>): PendingResult {
+  private register(work: FragmentWork<Context> | StreamWork<Context>): PendingResult {
     const id = String(this.nextId++);
     work.id = id;
-    work.queueOrder = this.queueSeq++;
-    if (work.kind === 'defer' && !this.singleDefer && !this.workById) {
-      this.singleDefer = work;
-    } else {
-      this.work.set(id, work);
-      if (work.kind === 'defer') (this.unsettledDefers ??= new Set()).add(work);
-      else {
-        work.streamIndexed = true;
-        addPathIndexed((this.streamIndex ??= {}), work);
-      }
-    }
+    if (work.kind === 'defer' && !this.singleDefer && !this.workById) this.singleDefer = work;
+    else this.work.set(id, work);
+    if (work instanceof OverlapWork) work.settle();
     const { path, label } = work;
     return label === undefined ? { id, path } : { id, path, label };
   }
 
   private remove(
     id: string,
-    work: DeferWork<Context> | StreamWork<Context>,
+    work: FragmentWork<Context> | StreamWork<Context>,
     prune = false,
     releaseCursor = true,
   ): boolean {
     const deleted = this.singleDefer === work || this.work.delete(id);
     if (deleted) {
       if (this.singleDefer === work) this.singleDefer = undefined;
-      if (this.boundedPending) this.releasePending();
-      if (work.kind === 'defer') this.unsettledDefers?.delete(work);
-      else this.deleteStream(work);
+      if (work instanceof OverlapWork) this.releaseFragment(work);
+      else if (this.boundedPending) this.releasePending();
     }
     if (prune) {
       work.pruned = true;
@@ -1614,27 +2062,26 @@ export class IncrementalDelivery<Context> implements StageCollector {
 
   private announceStage(
     stage: StageCollector | undefined,
-    invalidations?: Invalidations,
     target?: PendingResult[],
   ): PendingResult[] | undefined {
     if (!stage) return target;
     stage.signalHolder = undefined;
-    if ('kind' in stage) this.deleteStaged(stage as DeferWork<Context>);
+    this.adoptParts(stage);
 
-    const first = stage.firstWork as DeferWork<Context> | StreamWork<Context> | undefined;
+    const first = stage.firstWork as FragmentWork<Context> | StreamWork<Context> | undefined;
     if (!first) return target;
 
-    const more = stage.works as (DeferWork<Context> | StreamWork<Context>)[] | undefined;
+    const more = stage.works as (FragmentWork<Context> | StreamWork<Context>)[] | undefined;
     stage.firstWork = undefined;
     stage.works = undefined;
 
-    const firstDead = !first.alive() || !!(invalidations && invalidated(invalidations, first.path));
+    const firstDead = !first.alive();
     if (firstDead) first.cursor?.markDead();
     let moreDead: boolean[] | undefined;
     if (more) {
       for (let i = 0; i < more.length; i++) {
         const work = more[i];
-        if (!work.alive() || (invalidations && invalidated(invalidations, work.path))) {
+        if (!work.alive()) {
           work.cursor?.markDead();
           (moreDead ??= new Array<boolean>(more.length))[i] = true;
         }
@@ -1642,22 +2089,52 @@ export class IncrementalDelivery<Context> implements StageCollector {
     }
 
     let announced = target;
-    if (firstDead) {
-      this.discardStagedWork(first);
-    } else {
-      (announced ??= []).push(this.register(first));
-    }
-    if (more) {
-      for (let i = 0; i < more.length; i++) {
-        const work = more[i];
-        if (moreDead?.[i]) {
-          this.discardStagedWork(work);
-        } else {
-          (announced ??= []).push(this.register(work));
+    const announce = (work: FragmentWork<Context> | StreamWork<Context>, dead?: boolean) => {
+      if (dead) this.discardStagedWork(work);
+      else if (work instanceof OverlapWork) announced = this.announceFragment(work, announced);
+      else (announced ??= []).push(this.register(work));
+    };
+    announce(first, firstDead);
+    if (more) for (let i = 0; i < more.length; i++) announce(more[i], moreDead?.[i]);
+    return announced;
+  }
+
+  // @ref LLP 0010#overlapping-fragments
+  private separateOverlap(stage: StageCollector): void {
+    const staged = stage.parts;
+    if (!staged) return;
+    stage.parts = undefined;
+    const works = [stage.firstWork!, ...(stage.works ?? [])].filter(work => {
+      if (!(work instanceof OverlapWork)) return true;
+      this.releaseWork(work);
+      return false;
+    });
+    for (const parts of staged.values()) {
+      for (const { group, type, targets, paths } of parts) {
+        for (const { position, source } of targets) {
+          works.push(
+            new DeferWork(
+              this,
+              paths.of(position),
+              undefined,
+              {
+                scope: scopeFor(this.plan.scopes, []),
+                fields: group.fields,
+                failure: group.failure,
+                label: undefined,
+              },
+              type,
+              source,
+              undefined,
+              paths.boundaryOf(position),
+            ),
+          );
         }
       }
     }
-    return announced;
+
+    stage.firstWork = works.shift();
+    stage.works = works;
   }
 
   private foldTimedOutStage(
@@ -1665,15 +2142,10 @@ export class IncrementalDelivery<Context> implements StageCollector {
     data: Record<string, unknown> | null,
     basePath: ResponsePath,
     errors: ResponseError[],
-    initialInvalidations?: Invalidations,
-  ): {
-    data: Record<string, unknown> | null;
-    bubbledInvalidate?: ResponsePath;
-    invalidations?: Invalidations;
-  } {
+  ): Record<string, unknown> | null {
     let current = data;
-    let bubbledInvalidate: ResponsePath | undefined;
-    let invalidations = initialInvalidations;
+    let invalidations: Invalidations | undefined;
+    this.separateOverlap(stage);
     const baseLen = basePath.length;
     const at = (path: ResponsePath, start: number, endIdx: number) => {
       let target: unknown = current;
@@ -1692,12 +2164,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
         if (patch?.errors) errors.push(...patch.errors);
         if (invalidate !== undefined) {
           invalidations = invalidatePath(invalidations, invalidate);
-          if (invalidate.length <= baseLen) {
-            current = null;
-            if (!bubbledInvalidate || invalidate.length < bubbledInvalidate.length) {
-              bubbledInvalidate = invalidate;
-            }
-          } else {
+          if (invalidate.length <= baseLen) current = null;
+          else {
             const target = at(invalidate, baseLen, invalidate.length - 1);
             if (target) target[invalidate[invalidate.length - 1]] = null;
           }
@@ -1716,7 +2184,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
     if (more) {
       for (const work of more) finishTimedOut(work);
     }
-    return { data: current, bubbledInvalidate, invalidations };
+    return current;
   }
 
   private foldTimedOutStreamStages(
@@ -1725,13 +2193,9 @@ export class IncrementalDelivery<Context> implements StageCollector {
     start: number,
     basePath: ResponsePath,
     errors: ResponseError[],
-    initialInvalidations?: Invalidations,
-  ): {
-    bubbledInvalidate?: ResponsePath;
-    invalidations?: Invalidations;
-  } {
-    let bubbledInvalidate: ResponsePath | undefined;
-    let invalidations = initialInvalidations;
+  ): boolean {
+    let live = true;
+    let invalidations: Invalidations | undefined;
     const baseLen = basePath.length;
     const atItem = (path: ResponsePath, endIdx: number) => {
       const itemIdx = path[baseLen];
@@ -1757,11 +2221,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
         if (patch?.errors) errors.push(...patch.errors);
         if (invalidate !== undefined) {
           invalidations = invalidatePath(invalidations, invalidate);
-          if (invalidate.length <= baseLen) {
-            if (!bubbledInvalidate || invalidate.length < bubbledInvalidate.length) {
-              bubbledInvalidate = invalidate;
-            }
-          } else if (invalidate.length === baseLen + 1) {
+          if (invalidate.length <= baseLen) live = false;
+          else if (invalidate.length === baseLen + 1) {
             const itemIdx = invalidate[baseLen];
             if (typeof itemIdx === 'number') {
               const offset = itemIdx - start;
@@ -1779,6 +2240,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
       this.discardStagedWork(work);
     };
     for (const stage of stages) {
+      this.separateOverlap(stage);
       const first = stage.firstWork;
       const more = stage.works;
       stage.firstWork = undefined;
@@ -1789,7 +2251,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
       }
     }
 
-    return { bubbledInvalidate, invalidations };
+    return live;
   }
 
   private finishInitial(
@@ -1802,7 +2264,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
     if (hasTimeout(result)) {
       this.deadlineWon = true;
       const errors = [...result.errors!];
-      const { data } = this.foldTimedOutStage(this, result.data, [], errors);
+      const data = this.foldTimedOutStage(this, result.data, [], errors);
       this.abort();
       return { data, errors };
     }
@@ -1868,13 +2330,11 @@ export class IncrementalDelivery<Context> implements StageCollector {
     if (this.inFlightCount >= maxConcurrentStages || this.deadline?.expired() || this.limitError) {
       return false;
     }
-    const pendingInvalidations = this.settledInvalidations();
     for (const work of this.work.values()) {
       if (work.inFlight) continue;
-      if (pendingInvalidations && invalidated(pendingInvalidations, work.path)) continue;
       if (work.kind === 'defer') {
-        if (!work.settled) return true;
-      } else if (!work.cursor.synchronous && work.canReadMore() && !this.blockedByDefer(work)) {
+        if (work instanceof OverlapWork ? work.waiting.size : !work.settled) return true;
+      } else if (!work.cursor.synchronous && work.canReadMore()) {
         return true;
       }
     }
@@ -1927,59 +2387,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
     return settled ? settled.length - this.settledHead : 0;
   }
 
-  private settledInvalidations(): Invalidations | undefined {
-    const settled = this.settled;
-    if (!this.hasSettledInvalidation && !this.hasActiveInvalidation) return undefined;
-
-    let invalidations: Invalidations | undefined;
-    if (this.hasSettledInvalidation && settled && this.settledHead < settled.length) {
-      for (let i = this.settledHead; i < settled.length; i++) {
-        const entry = settled[i]!;
-        if (entry.kind === 'defer') {
-          if (entry.result?.data === null) {
-            invalidations = invalidatePath(invalidations, entry.boundary);
-          }
-        } else if (entry.bufferedInvalidate) {
-          invalidations = invalidatePath(invalidations, entry.bufferedInvalidate);
-        }
-      }
-    }
-    if (this.hasActiveInvalidation) {
-      let stillActive = false;
-      const active = this.activeWork;
-      if (active?.size) {
-        for (const entry of active) {
-          const boundary =
-            entry.kind === 'defer'
-              ? entry.boundaryFailed
-              : (entry.bufferedInvalidate ?? entry.inFlightStage?.boundaryFailed);
-          if (boundary) {
-            stillActive = true;
-            invalidations = invalidatePath(invalidations, boundary);
-          }
-        }
-      }
-      if (!stillActive) this.hasActiveInvalidation = false;
-    }
-    return invalidations;
-  }
-
-  private blockedByDefer(stream: StreamWork<Context>): boolean {
-    const defers = this.unsettledDefers;
-    if (!defers?.size) return false;
-    const streamOrder = stream.queueOrder;
-    for (const defer of defers) {
-      if (defer.queueOrder > streamOrder) break;
-      if (byPath(defer.boundary, stream.path)) return true;
-    }
-    return false;
-  }
-
-  private enqueueSettled(work: DeferWork<Context> | StreamWork<Context>): void {
-    if (work.kind === 'defer') {
-      if (work.result?.data === null) this.hasSettledInvalidation = true;
-    } else {
-      if (work.bufferedInvalidate) this.hasSettledInvalidation = true;
+  private enqueueSettled(work: FragmentWork<Context> | StreamWork<Context>): void {
+    if (work.kind === 'stream') {
       if (work.queued) return;
       work.queued = true;
     }
@@ -2017,7 +2426,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
         }
       } else if (
         entry.bufferedTimedOut ||
-        entry.bufferedInvalidate !== undefined ||
+        entry.bufferedFailure ||
         entry.bufferedItems.length >= streamBatchSize
       ) {
         return true;
@@ -2065,6 +2474,69 @@ export class IncrementalDelivery<Context> implements StageCollector {
     this.armFlushWindow(this.flushWindowMs);
   }
 
+  // @ref LLP 0010#overlapping-fragments
+  settleOverlap(work: OverlapWork<Context>): void {
+    if (work.settled) return;
+    work.settled = true;
+    this.enqueueSettled(work);
+  }
+
+  queueLaunch(work: OverlapWork<Context>): void {
+    (this.launching ??= new Set()).add(work);
+  }
+
+  canBeginPart(work: OverlapWork<Context>): boolean {
+    if (this.limitError || this.cancellation.aborted) return false;
+    if (this.inFlightCount < maxConcurrentStages) return true;
+    this.queueLaunch(work);
+    return false;
+  }
+
+  private launchQueued(): void {
+    if (!this.launching || this.cancellation.aborted) return;
+    for (const work of this.launching) {
+      if (this.inFlightCount >= maxConcurrentStages || this.limitError) return;
+      this.launching.delete(work);
+      work.launch();
+    }
+  }
+
+  finishPart(part: OverlapPart<Context>): void {
+    if (!part.inFlight) return;
+    part.inFlight = false;
+    this.inFlightCount--;
+  }
+
+  trackPart(part: OverlapPart<Context>, promise: PromiseLike<ExecutionResult>): void {
+    this.asyncActivity = true;
+    part.inFlight = true;
+    this.inFlightCount++;
+    Promise.resolve(promise).then(
+      result => {
+        this.finishPart(part);
+        try {
+          part.settle(result);
+          this.resumeOverlap();
+        } catch (cause) {
+          this.rejectRead(cause);
+        }
+      },
+      cause => {
+        this.finishPart(part);
+        if (part.needed()) this.rejectRead(cause);
+      },
+    );
+  }
+
+  private resumeOverlap(): void {
+    if (this.cancellation.aborted) return;
+    this.launchQueued();
+    if (!this.head) return;
+    if (!this.settledCount()) this.pump(false);
+    if (this.limitError) this.getFlushTimer().scheduleMicrotask();
+    else this.scheduleDelivery();
+  }
+
   private trackAsyncDefer(work: DeferWork<Context>, promise: PromiseLike<ExecutionResult>): void {
     this.asyncActivity = true;
     work.inFlight = true;
@@ -2097,7 +2569,7 @@ export class IncrementalDelivery<Context> implements StageCollector {
   }
 
   private finishDiscardedWork(work: Work, closedNow: boolean, boundaryPath?: ResponsePath): void {
-    if (this.boundedPending) this.releasePending();
+    this.releaseWork(work);
     if (work.cursor) {
       this.untrackSource(work.cursor);
       work.cursor.finishCancel(closedNow, boundaryPath);
@@ -2129,138 +2601,45 @@ export class IncrementalDelivery<Context> implements StageCollector {
     }
   }
 
+  onItemsFailed(boundary: ResponsePath, stage: StageCollector): void {
+    stage.boundaryFailed = boundary;
+    this.keepOverlap(stage, () => this.discardStageWorks(stage, false, boundary));
+    stage.owner?.cancelOuterCursor(boundary);
+  }
+
   onBoundaryFailed(boundary: ResponsePath, sourceStage: StageCollector): void {
     sourceStage.boundaryFailed = boundary;
-    this.hasActiveInvalidation = true;
     this.discardStageWorks(sourceStage, false, boundary);
     sourceStage.owner?.cancelOuterCursor(boundary);
-    this.cancelActiveInvalidated(boundary, sourceStage);
-  }
-
-  onStreamFailed(boundary: ResponsePath, work: StreamWork<Context>): void {
-    this.hasActiveInvalidation = true;
-    this.cancelActiveInvalidated(boundary, work);
-  }
-
-  private cancelActiveInvalidated(
-    boundary: ResponsePath,
-    source: DeferWork<Context> | StreamWork<Context> | StageCollector,
-  ): void {
-    let matched: (DeferWork<Context> | StreamWork<Context>)[] | undefined;
-    const active = this.activeWork;
-    if (active?.size) {
-      for (const work of active) {
-        if (work === source || (work.kind === 'stream' && work.inFlightStage === source)) continue;
-        if (!work.alive() || isPrefix(boundary, work.path)) {
-          if (work.kind === 'defer' && work.settled) continue;
-          if (work.pruned) continue;
-          work.pruned = true;
-          work.cursor?.markDead();
-          (matched ??= []).push(work);
-        }
-      }
-    }
-    const takenStreams = takePathUnder(
-      this.streamIndex,
-      boundary,
-      source,
-      work => work.inFlightStage === source,
-    );
-    this.streamIndex = takenStreams.root;
-    const streams = takenStreams.matched;
-    if (streams) {
-      for (let i = 0; i < streams.length; i++) {
-        const work = streams[i];
-        work.streamIndexed = false;
-        if (work.pruned) continue;
-        work.pruned = true;
-        work.cursor.markDead();
-        (matched ??= []).push(work);
-      }
-    }
-    const takenStaged = takePathUnder(this.stagedIndex, boundary, source);
-    this.stagedIndex = takenStaged.root;
-    const staged = takenStaged.matched;
-    if (staged) {
-      for (let i = 0; i < staged.length; i++) {
-        const work = staged[i];
-        work.stagedIndexed = false;
-        if (work.kind === 'defer') this.discardStage(work, false);
-        else work.discardBufferedStages(false);
-      }
-    }
-    let freed = false;
-    if (matched) {
-      for (let i = 0; i < matched.length; i++) {
-        const work = matched[i];
-        if (work.inFlight) {
-          work.inFlight = false;
-          this.inFlightCount--;
-          this.activeWork?.delete(work);
-          freed = true;
-        }
-        if (work.kind === 'defer') {
-          work.cancelStage();
-          this.discardStage(work);
-        } else {
-          work.cancelStage();
-          if (work.cursor) this.release(work.cursor, true, boundary);
-        }
-      }
-    }
-    if (
-      freed &&
-      !this.pumping &&
-      !this.cancellation.aborted &&
-      !this.limitError &&
-      !this.deadline?.expired()
-    ) {
-      if (this.head) {
-        this.pump(false);
-        if (this.settledCount() > 0) this.scheduleDelivery();
-      } else if (this.started && this.asyncActivity) {
-        this.armLookahead();
-      }
-    }
   }
 
   private onAsyncDeferSettled(work: DeferWork<Context>, result: ExecutionResult): void {
+    this.launchQueued();
     if (work.pruned || this.cancellation.aborted || !this.work.has(work.id)) {
-      this.discardStage(work);
+      work.discard();
       return;
     }
     work.settled = true;
-    this.unsettledDefers?.delete(work);
     work.result = result;
-    if (result.data !== null && (work.firstWork || work.signalHolder)) this.addStaged(work);
     this.enqueueSettled(work);
-    if (result.data === null && !hasTimeout(result)) {
-      this.cancelActiveInvalidated(work.boundary, work);
-    }
     if (this.head) this.scheduleDelivery();
   }
 
   private onAsyncStreamSettled(work: StreamWork<Context>): void {
+    this.launchQueued();
     if (this.cancellation.aborted || !this.work.has(work.id)) {
       work.discardBuffered();
       return;
     }
     if (work.pruned) return;
     if (work.hasBuffered()) this.enqueueSettled(work);
-    if (work.bufferedInvalidate && !work.bufferedTimedOut) {
-      this.cancelActiveInvalidated(work.bufferedInvalidate, work);
-    }
     if (
       work.canReadMore() &&
       !this.limitError &&
       !this.deadline?.expired() &&
-      (!this.head || this.flushWindowMs !== undefined) &&
-      !this.blockedByDefer(work)
+      (!this.head || this.flushWindowMs !== undefined)
     ) {
-      const pendingInvalidations = this.settledInvalidations();
-      if (!pendingInvalidations || !invalidated(pendingInvalidations, work.path)) {
-        this.launchStream(work);
-      }
+      this.launchStream(work);
     }
     if (this.head) this.scheduleDelivery();
   }
@@ -2299,9 +2678,6 @@ export class IncrementalDelivery<Context> implements StageCollector {
       return true;
     }
     if (work.hasBuffered()) this.enqueueSettled(work);
-    if (work.bufferedInvalidate && !work.bufferedTimedOut) {
-      this.cancelActiveInvalidated(work.bufferedInvalidate, work);
-    }
     return false;
   }
 
@@ -2309,47 +2685,35 @@ export class IncrementalDelivery<Context> implements StageCollector {
     if (this.pumping) return;
     this.pumping = true;
     try {
-      let syncInvalidations = this.settledInvalidations();
       for (const work of this.work.values()) {
         if (this.cancellation.aborted || this.limitError) return;
         if (this.inFlightCount >= maxConcurrentStages) break;
         if (work.inFlight || work.pruned) continue;
-        if (syncInvalidations && invalidated(syncInvalidations, work.path)) continue;
 
         if (work.kind === 'defer') {
           if (work.settled) continue;
+          if (work instanceof OverlapWork) {
+            work.launch();
+            this.launchQueued();
+            if (this.limitError) return;
+            if (work.result && hasTimeout(work.result)) break;
+            continue;
+          }
           const result = work.start();
           if (pending(result)) {
             this.trackAsyncDefer(work, result);
-            if (work.boundaryFailed) {
-              syncInvalidations = invalidatePath(syncInvalidations, work.boundaryFailed);
-            }
           } else {
             work.settled = true;
-            this.unsettledDefers?.delete(work);
             work.result = result;
-            if (result.data !== null && (work.firstWork || work.signalHolder)) {
-              this.addStaged(work);
-            }
             this.enqueueSettled(work);
             if (this.limitError) return;
-            if (result.data === null) {
-              syncInvalidations = invalidatePath(syncInvalidations, work.boundary);
-              if (!hasTimeout(result)) this.cancelActiveInvalidated(work.boundary, work);
-            }
             if (hasTimeout(result)) break;
           }
         } else {
           if (!work.canReadMore()) continue;
           if (lookahead && work.cursor.synchronous) continue;
-          if (this.blockedByDefer(work)) continue;
           this.launchStream(work);
           if (this.limitError) return;
-
-          const streamBoundary = work.bufferedInvalidate ?? work.inFlightStage?.boundaryFailed;
-          if (streamBoundary) {
-            syncInvalidations = invalidatePath(syncInvalidations, streamBoundary);
-          }
           if (work.bufferedTimedOut) break;
         }
       }
@@ -2403,13 +2767,12 @@ export class IncrementalDelivery<Context> implements StageCollector {
         this.flushWindowMs === undefined
       ) {
         const work = this.singleDefer ?? this.work.values().next().value!;
-        if (work.kind === 'defer' && !work.inFlight && !work.settled) {
+        if (work instanceof DeferWork && !work.inFlight && !work.settled) {
           const result = work.start();
           if (pending(result)) {
             this.trackAsyncDefer(work, result);
           } else {
             work.settled = true;
-            this.unsettledDefers?.delete(work);
             work.result = result;
             this.finishRead(this.publishSingleDefer(work), onAdvance);
           }
@@ -2455,29 +2818,6 @@ export class IncrementalDelivery<Context> implements StageCollector {
     }
   }
 
-  private pruneInvalidated(invalidations: Invalidations, completed: CompletedResult[]): void {
-    let pruned: (DeferWork<Context> | StreamWork<Context>)[] | undefined;
-    for (const work of this.work.values()) {
-      if (invalidated(invalidations, work.path)) {
-        work.pruned = true;
-        work.cursor?.markDead();
-        (pruned ??= []).push(work);
-      }
-    }
-    if (!pruned) return;
-    for (let i = 0; i < pruned.length; i++) {
-      const work = pruned[i];
-      const { id } = work;
-      this.remove(id, work, true);
-      if (work.kind === 'defer') {
-        this.discardStage(work);
-      } else {
-        work.discardBuffered();
-      }
-      completed.push({ id });
-    }
-  }
-
   private publishSingleDefer(work: DeferWork<Context>): IteratorResult<IncrementalPayload> {
     if (this.cancellation.aborted) return end;
     if (this.limitError) {
@@ -2492,12 +2832,9 @@ export class IncrementalDelivery<Context> implements StageCollector {
     this.remove(id, work);
     let patch: IncrementalPatch | undefined;
     let completed: CompletedResult[];
-    let invalidations: Invalidations | undefined;
     if (data === null) {
       this.discardStage(work);
       completed = [errors?.length ? { id, errors } : { id }];
-      invalidations = invalidatePath(undefined, work.boundary);
-      this.pruneInvalidated(invalidations, completed);
     } else {
       patch = errors ? { id, data, errors } : { id, data };
       completed = [{ id }];
@@ -2505,27 +2842,21 @@ export class IncrementalDelivery<Context> implements StageCollector {
     if (timedOut) {
       if (data !== null && work.firstWork) {
         const mergedErrors = errors ? [...errors] : [];
-        const folded = this.foldTimedOutStage(work, data, work.path, mergedErrors, invalidations);
-        invalidations = folded.invalidations;
-        if (folded.data === null) {
+        const folded = this.foldTimedOutStage(work, data, work.path, mergedErrors);
+        if (folded === null) {
           patch = undefined;
-          invalidations = invalidatePath(invalidations, folded.bubbledInvalidate ?? work.boundary);
           completed = [mergedErrors.length ? { id, errors: mergedErrors } : { id }];
-          this.pruneInvalidated(invalidations, completed);
         } else {
           patch = mergedErrors.length
-            ? { id, data: folded.data, errors: mergedErrors }
-            : { id, data: folded.data };
+            ? { id, data: folded, errors: mergedErrors }
+            : { id, data: folded };
         }
       } else {
         this.discardStage(work);
       }
-      return {
-        done: false,
-        value: this.completeTimedOut(completed, patch ? [patch] : [], invalidations),
-      };
+      return { done: false, value: this.completeTimedOut(completed, patch ? [patch] : []) };
     }
-    const pendingResults = data !== null ? this.announceStage(work, invalidations) : undefined;
+    const pendingResults = data !== null ? this.announceStage(work) : undefined;
     const value: {
       -readonly [K in keyof SubsequentIncrementalPayload]: SubsequentIncrementalPayload[K];
     } = { hasNext: !!pendingResults };
@@ -2548,7 +2879,6 @@ export class IncrementalDelivery<Context> implements StageCollector {
 
       let patches: IncrementalPatch[] | undefined;
       let completed: CompletedResult[] | undefined;
-      let invalidations: Invalidations | undefined;
       let stagedOwners:
         | (
             | {
@@ -2556,6 +2886,11 @@ export class IncrementalDelivery<Context> implements StageCollector {
                 readonly work: DeferWork<Context>;
                 readonly patchIndex: number;
                 readonly completedIndex: number;
+              }
+            | {
+                readonly kind: 'overlap';
+                readonly work: OverlapWork<Context>;
+                readonly parts: readonly OverlapPart<Context>[];
               }
             | {
                 readonly kind: 'stream';
@@ -2576,11 +2911,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
         this.settledHead = i + 1;
         const { id } = work;
         if (!this.work.has(id)) {
-          if (work.kind === 'defer') this.discardStage(work);
+          if (work.kind === 'defer') work.discard();
           else work.discardBuffered();
-          continue;
-        }
-        if (invalidations && invalidated(invalidations, work.path)) {
           continue;
         }
         if (work.kind === 'defer') {
@@ -2588,11 +2920,15 @@ export class IncrementalDelivery<Context> implements StageCollector {
           const deferTimedOut = hasTimeout(result);
           if (deferTimedOut) this.deadlineWon = true;
           this.remove(id, work);
+          if (work instanceof OverlapWork) work.forgetResult();
           const { data, errors } = result;
           if (data === null) {
-            this.discardStage(work);
+            work.discard();
             (completed ??= []).push(errors?.length ? { id, errors } : { id });
-            invalidations = invalidatePath(invalidations, work.boundary);
+          } else if (work instanceof OverlapWork) {
+            const parts = work.publish((patches ??= []));
+            (completed ??= []).push({ id });
+            (stagedOwners ??= []).push({ kind: 'overlap', work, parts });
           } else {
             const patchIndex =
               (patches ??= []).push(errors ? { id, data, errors } : { id, data }) - 1;
@@ -2601,7 +2937,6 @@ export class IncrementalDelivery<Context> implements StageCollector {
               (stagedOwners ??= []).push({ kind: 'defer', work, patchIndex, completedIndex });
             } else if (work.signalHolder) {
               work.signalHolder = undefined;
-              this.deleteStaged(work);
             }
           }
           if (deferTimedOut) {
@@ -2624,19 +2959,15 @@ export class IncrementalDelivery<Context> implements StageCollector {
             this.remove(
               id,
               work,
-              Boolean(drained.invalidate || drained.terminalErrors?.length),
+              Boolean(drained.failed || drained.terminalErrors?.length),
               !drained.timedOut,
             );
             completedIndex =
               (completed ??= []).push(
                 drained.terminalErrors?.length ? { id, errors: drained.terminalErrors } : { id },
               ) - 1;
-            if (drained.invalidate) {
-              invalidations = invalidatePath(invalidations, drained.invalidate);
-            }
           } else if (this.work.size > 1) {
             this.work.delete(id);
-            work.queueOrder = this.queueSeq++;
             this.work.set(id, work);
           }
           if (patchIndex >= 0 && drained.stages) {
@@ -2660,7 +2991,6 @@ export class IncrementalDelivery<Context> implements StageCollector {
       if (this.settledHead >= settled.length) {
         settled.length = 0;
         this.settledHead = 0;
-        this.hasSettledInvalidation = false;
       } else if (this.settledHead >= maxPayloadEntries && this.settledHead * 2 >= settled.length) {
         settled = this.settled = settled.slice(this.settledHead);
         this.settledHead = 0;
@@ -2669,10 +2999,13 @@ export class IncrementalDelivery<Context> implements StageCollector {
       if (timedOut) {
         const finalPatches = patches ?? [];
         const finalCompleted = completed ?? [];
+        let announced: PendingResult[] | undefined;
         if (stagedOwners) {
           let droppedAny = false;
           for (const owner of stagedOwners) {
-            if (owner.kind === 'defer') {
+            if (owner.kind === 'overlap') {
+              announced = this.announceOverlap(owner.work, owner.parts, announced);
+            } else if (owner.kind === 'defer') {
               const { work, patchIndex, completedIndex } = owner;
               const existing = finalPatches[patchIndex] as {
                 id: string;
@@ -2680,26 +3013,15 @@ export class IncrementalDelivery<Context> implements StageCollector {
                 errors?: readonly ResponseError[];
               };
               const mergedErrors = existing.errors ? [...existing.errors] : [];
-              const folded = this.foldTimedOutStage(
-                work,
-                existing.data,
-                work.path,
-                mergedErrors,
-                invalidations,
-              );
-              invalidations = folded.invalidations;
-              if (folded.data === null) {
+              const folded = this.foldTimedOutStage(work, existing.data, work.path, mergedErrors);
+              if (folded === null) {
                 droppedAny = true;
                 (finalPatches as (IncrementalPatch | undefined)[])[patchIndex] = undefined;
-                invalidations = invalidatePath(
-                  invalidations,
-                  folded.bubbledInvalidate ?? work.boundary,
-                );
                 finalCompleted[completedIndex] = mergedErrors.length
                   ? { id: work.id, errors: mergedErrors }
                   : { id: work.id };
               } else if (mergedErrors.length) {
-                finalPatches[patchIndex] = { id: work.id, data: folded.data, errors: mergedErrors };
+                finalPatches[patchIndex] = { id: work.id, data: folded, errors: mergedErrors };
               }
             } else {
               const { work, stages, start, items, patchIndex, completedIndex } = owner;
@@ -2710,19 +3032,9 @@ export class IncrementalDelivery<Context> implements StageCollector {
                 errors?: readonly ResponseError[];
               };
               const mergedErrors = existing.errors ? [...existing.errors] : [];
-              const folded = this.foldTimedOutStreamStages(
-                stages,
-                items,
-                start,
-                work.path,
-                mergedErrors,
-                invalidations,
-              );
-              invalidations = folded.invalidations;
-              if (folded.bubbledInvalidate !== undefined) {
+              if (!this.foldTimedOutStreamStages(stages, items, start, work.path, mergedErrors)) {
                 droppedAny = true;
                 (finalPatches as (IncrementalPatch | undefined)[])[patchIndex] = undefined;
-                invalidations = invalidatePath(invalidations, folded.bubbledInvalidate);
                 if (completedIndex >= 0) {
                   const prior = finalCompleted[completedIndex].errors;
                   const combined = prior ? [...prior, ...mergedErrors] : mergedErrors;
@@ -2749,33 +3061,31 @@ export class IncrementalDelivery<Context> implements StageCollector {
         }
         return {
           done: false,
-          value: this.completeTimedOut(finalCompleted, finalPatches, invalidations),
+          value: this.completeTimedOut(finalCompleted, finalPatches, announced),
         };
-      }
-
-      if (invalidations) {
-        this.pruneInvalidated(invalidations, (completed ??= []));
       }
 
       let pendingResults: PendingResult[] | undefined;
       if (stagedOwners) {
         for (const owner of stagedOwners) {
           if (owner.kind === 'defer') {
-            pendingResults = this.announceStage(owner.work, invalidations, pendingResults);
+            pendingResults = this.announceStage(owner.work, pendingResults);
+          } else if (owner.kind === 'overlap') {
+            pendingResults = this.announceOverlap(owner.work, owner.parts, pendingResults);
           } else {
             for (const stage of owner.stages) {
-              pendingResults = this.announceStage(stage, invalidations, pendingResults);
+              pendingResults = this.announceStage(stage, pendingResults);
             }
           }
         }
       }
 
-      if (pendingResults || patches || completed) {
+      if (pendingResults || patches?.length || completed) {
         const value: {
           -readonly [K in keyof SubsequentIncrementalPayload]: SubsequentIncrementalPayload[K];
         } = { hasNext: this.work.size !== 0 };
         if (pendingResults) value.pending = pendingResults;
-        if (patches) value.incremental = patches;
+        if (patches?.length) value.incremental = patches;
         if (completed) value.completed = completed;
         return { done: false, value };
       }
@@ -2789,11 +3099,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
     this.lookaheadTimer?.cancel();
     const completed: CompletedResult[] = [];
     for (const work of this.work.values()) {
-      if (work.kind === 'defer') {
-        if (work.firstWork) this.discardStage(work);
-      } else {
-        work.discardBuffered();
-      }
+      if (work.kind === 'defer') work.discard();
+      else work.discardBuffered();
       completed.push({ id: work.id, errors: [this.limitError!] });
     }
     return { hasNext: false, completed };
@@ -2810,23 +3117,31 @@ export class IncrementalDelivery<Context> implements StageCollector {
   private completeTimedOut(
     completed: CompletedResult[],
     patches: IncrementalPatch[],
-    initialInvalidations?: Invalidations,
+    announced?: PendingResult[],
   ): IncrementalPayload {
     this.deadlineWon = true;
     this.flushTimer?.cancel();
     this.lookaheadTimer?.cancel();
-    let invalidations = initialInvalidations;
+    let pendingResults = announced;
     for (const work of this.work.values()) {
+      if (work instanceof OverlapWork) {
+        const { data, errors } = work.result ?? work.timedOut();
+        if (data === null) {
+          work.discard();
+          completed.push({ id: work.id, errors });
+        } else {
+          const parts = work.publish(patches);
+          completed.push({ id: work.id });
+          pendingResults = this.announceOverlap(work, parts, pendingResults);
+        }
+        continue;
+      }
       const dead = work.pruned || !work.alive();
-      if (
-        (invalidations && invalidated(invalidations, work.path)) ||
-        (dead && (work.kind !== 'stream' || !work.hasBuffered()))
-      ) {
+      if (dead && (work.kind !== 'stream' || !work.hasBuffered())) {
         work.pruned = true;
         work.cancelStage();
-        if (work.kind === 'defer') {
-          if (work.firstWork) this.discardStage(work);
-        } else if (work.hasBuffered() || work.pendingRead !== undefined) {
+        if (work.kind === 'defer') work.discard();
+        else if (work.hasBuffered() || work.pendingRead !== undefined) {
           work.discardBuffered();
         }
         completed.push({ id: work.id });
@@ -2835,28 +3150,21 @@ export class IncrementalDelivery<Context> implements StageCollector {
       if (work.kind === 'stream') {
         if (work.hasBuffered()) {
           const drained = work.drain();
-          if (drained.complete && drained.invalidate) {
-            invalidations = invalidatePath(invalidations, drained.invalidate);
-          }
-          let bubbledInvalidate: ResponsePath | undefined;
+          let live = true;
           let streamErrors = drained.errors ? [...drained.errors] : undefined;
           if (drained.items.length > 0 && drained.stages) {
             const merged = streamErrors ?? (streamErrors = []);
-            const folded = this.foldTimedOutStreamStages(
+            live = this.foldTimedOutStreamStages(
               drained.stages,
               drained.items,
               drained.start,
               work.path,
               merged,
-              invalidations,
             );
-            invalidations = folded.invalidations;
-            bubbledInvalidate = folded.bubbledInvalidate;
           } else if (drained.stages) {
             for (const stage of drained.stages) this.discardStage(stage);
           }
-          if (bubbledInvalidate !== undefined) {
-            invalidations = invalidatePath(invalidations, bubbledInvalidate);
+          if (!live) {
             const combined = drained.terminalErrors
               ? [...drained.terminalErrors, ...(streamErrors ?? [])]
               : streamErrors;
@@ -2883,25 +3191,19 @@ export class IncrementalDelivery<Context> implements StageCollector {
         const { data, errors } = work.result;
         if (data === null) {
           this.discardStage(work);
-          invalidations = invalidatePath(invalidations, work.boundary);
           completed.push(errors?.length ? { id: work.id, errors } : { id: work.id });
         } else if (work.firstWork) {
           const mergedErrors = errors ? [...errors] : [];
-          const folded = this.foldTimedOutStage(work, data, work.path, mergedErrors, invalidations);
-          invalidations = folded.invalidations;
-          if (folded.data === null) {
-            invalidations = invalidatePath(
-              invalidations,
-              folded.bubbledInvalidate ?? work.boundary,
-            );
+          const folded = this.foldTimedOutStage(work, data, work.path, mergedErrors);
+          if (folded === null) {
             completed.push(
               mergedErrors.length ? { id: work.id, errors: mergedErrors } : { id: work.id },
             );
           } else {
             patches.push(
               mergedErrors.length
-                ? { id: work.id, data: folded.data, errors: mergedErrors }
-                : { id: work.id, data: folded.data },
+                ? { id: work.id, data: folded, errors: mergedErrors }
+                : { id: work.id, data: folded },
             );
             completed.push({ id: work.id });
           }
@@ -2911,15 +3213,17 @@ export class IncrementalDelivery<Context> implements StageCollector {
         }
         continue;
       }
-      const { errors, patch, invalidate } = this.timeoutWork(work);
-      if (invalidate) invalidations = invalidatePath(invalidations, invalidate);
+      const { errors, patch } = this.timeoutWork(work);
       if (patch) patches.push(patch);
       completed.push(errors?.length ? { id: work.id, errors } : { id: work.id });
     }
 
-    return patches.length
-      ? { hasNext: false, incremental: patches, completed }
-      : { hasNext: false, completed };
+    return {
+      hasNext: false,
+      ...(pendingResults ? { pending: pendingResults } : {}),
+      ...(patches.length ? { incremental: patches } : {}),
+      completed,
+    };
   }
 
   abort(): void {
@@ -2944,28 +3248,20 @@ export class IncrementalDelivery<Context> implements StageCollector {
     }
 
     this.tail = undefined;
-    this.stagedIndex = undefined;
-    this.streamIndex = undefined;
     if (this.firstWork) this.discardStage(this);
     if (this.started && (this.singleDefer || this.workById?.size)) {
       for (const work of this.work.values()) {
-        work.stagedIndexed = false;
-        if (work.kind === 'defer') {
-          if (work.firstWork) this.discardStage(work, false);
-        } else {
-          work.streamIndexed = false;
-          work.discardBuffered();
-        }
+        if (work.kind === 'defer') work.discard();
+        else work.discardBuffered();
       }
     }
 
     this.singleDefer = undefined;
     this.workById?.clear();
+    this.launching = undefined;
     if (this.activeWork) {
       for (const work of this.activeWork) {
         work.inFlight = false;
-        work.stagedIndexed = false;
-        if (work.kind === 'stream') work.streamIndexed = false;
         work.cancelStage();
       }
       this.activeWork.clear();
@@ -2973,10 +3269,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
     this.inFlightCount = 0;
     if (this.settled) this.settled.length = 0;
     this.settledHead = 0;
-    this.hasSettledInvalidation = false;
-    this.hasActiveInvalidation = false;
     this.reservedPending = 0;
-    this.unsettledDefers?.clear();
+    this.nulledClaims = undefined;
     if (!this.activeSources) return;
     for (const source of this.activeSources) this.release(source);
   }

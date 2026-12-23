@@ -5,10 +5,12 @@ import {
   compileFieldInputs,
   compileVariableArguments,
   coerceVariableArguments,
+  InputPlan,
   isConstant,
 } from '../internal';
 import { Kind } from '@gqqql/ast';
 import { parse, parseType, parseValue } from '@gqqql/query-parser';
+import { parseWithFragmentArguments } from '@gqqql/query-parser/internal';
 import { rootType, schemaFromSDL } from '@gqqql/schema/internal';
 import { parseSchema } from '@gqqql/schema-parser';
 import { describe, expect, it, vi } from 'vitest';
@@ -970,4 +972,50 @@ it('preserves extensions alongside the lazy input path', () => {
     code: 'BAD',
     inputPath: ['items', 0],
   });
+});
+
+it('compares equal fragment arguments by content without opening custom scalars', () => {
+  const plan = new InputPlan();
+  const operation = {};
+  const document = parseWithFragmentArguments(
+    'fragment F($first: Opaque $p: Point $g: [[Point!]] $o: Opaque $n: Float) on Query { f }',
+  );
+  const fragment = document.definitions[0];
+  if (fragment.kind !== Kind.Fragment) throw new Error('Expected fragment');
+  const scope = (locals: Record<string, unknown>, values = operation) =>
+    plan.fragmentScope(fragment.variables, values, locals);
+  const opaque = () => ({
+    get value() {
+      throw new Error('opened');
+    },
+  });
+  const shared = opaque();
+  const both = (value: object) => ({ first: value, p: value });
+  const repeated = () => {
+    let point: Record<string, unknown> = { x: 1 };
+    for (let i = 0; i < 2000; i++) point = { x: i, next: point };
+    return { g: [[point, point], [point]] };
+  };
+  for (const [left, right] of [
+    [{ n: NaN }, { n: NaN }],
+    [{ p: { x: 1, next: { x: 2 } } }, { p: { x: 1, next: { x: 2 } } }],
+    [{ o: shared }, { o: shared }],
+    [repeated(), repeated()],
+  ]) {
+    expect(InputPlan.same(schema, scope(left), scope(right))).toBe(true);
+  }
+  for (const [left, right] of [
+    [{ n: 0 }, { n: -0 }],
+    [{ n: null }, {}],
+    [{ p: { x: 1 } }, { p: null }],
+    [{ p: { x: 1 } }, { p: { x: 1, next: null } }],
+    [{ g: [[{ x: 1 }]] }, { g: [[{ x: 1 }], []] }],
+    [{ o: opaque() }, { o: opaque() }],
+    [both({ x: 1 }), both({ x: 1 })],
+  ]) {
+    expect(InputPlan.same(schema, scope(left), scope(right))).toBe(false);
+    expect(InputPlan.same(schema, scope(right), scope(left))).toBe(false);
+  }
+  expect(InputPlan.same(schema, scope({ n: 1 }), scope({ n: 1 }, {}))).toBe(false);
+  expect(InputPlan.same(schema, undefined, undefined)).toBe(true);
 });

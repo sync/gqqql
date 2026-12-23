@@ -117,6 +117,7 @@ export interface ScopeIndex {
 export interface SelectionScope {
   readonly sets: readonly SelectionSet[];
   readonly coordinate?: string;
+  readonly sharing?: ScopeSharing;
   readonly concrete: WeakMap<ObjectType, WeakMap<SelectionSet, readonly CompiledSelection[]>>;
 }
 
@@ -136,7 +137,7 @@ export interface OperationPlan {
   readonly bindings?: FragmentBindings;
 }
 
-function scopeFor(index: ScopeIndex, sets: readonly SelectionSet[]): SelectionScope {
+export function scopeFor(index: ScopeIndex, sets: readonly SelectionSet[]): SelectionScope {
   const recipe = (index as RecipeScopeIndex)[recipeKey];
   if (recipe) {
     const baked = recipe.program.read?.(sets);
@@ -370,7 +371,7 @@ export function guardedInputs(
 }
 
 type DeferOutcome = { readonly active: boolean; readonly label: string | undefined } | undefined;
-type DeferOutcomeCache = Map<Directive, Map<ValueMap, DeferOutcome>>;
+type DeferOutcomeCache = Map<Directive, Map<ValueMap, DeferOutcome | FragmentArgumentError>>;
 
 function hasCustomDefer(operation: OperationPlan): boolean {
   if (!operation.delivery) return false;
@@ -492,7 +493,11 @@ function coerceDefer(
   if (inspection && custom) return { active: true, label: undefined };
 
   let byScope = deferCache?.get(directive);
-  if (byScope?.has(variables)) return byScope.get(variables);
+  if (byScope?.has(variables)) {
+    const known = byScope.get(variables);
+    if (known instanceof FragmentArgumentError) throw known;
+    return known;
+  }
 
   const inputs = operation.bindings?.inputs ?? operation.inputs;
   const result = compileArgumentCoercion(
@@ -502,29 +507,105 @@ function coerceDefer(
     custom && stopped ? guardedInputs(inputs, stopped) : inputs,
   ).coerce(variables);
   if (custom && stopped?.()) return undefined;
-  if (!result.ok) {
-    if (inspection) return { active: true, label: undefined };
-    throw new FragmentArgumentError(result.error);
-  }
-  const outcome: DeferOutcome = {
-    active: result.value.if !== false,
-    label: typeof result.value.label === 'string' ? result.value.label : undefined,
-  };
+  if (!result.ok && inspection) return { active: true, label: undefined };
+
+  const outcome = result.ok
+    ? {
+        active: result.value.if !== false,
+        label: typeof result.value.label === 'string' ? result.value.label : undefined,
+      }
+    : new FragmentArgumentError(result.error);
   if (deferCache) {
     if (!byScope) deferCache.set(directive, (byScope = new Map()));
     byScope.set(variables, outcome);
   }
+  if (outcome instanceof FragmentArgumentError) throw outcome;
   return outcome;
 }
 
 export interface DeferredSelection {
   readonly scope: SelectionScope;
   readonly label: string | undefined;
+  readonly directive?: Directive;
 }
 
 export interface IncrementalSelection {
   readonly fields: readonly FieldPlan[];
   readonly deferred: readonly DeferredSelection[];
+  readonly overlap?: OverlapSelection;
+}
+
+// @ref LLP 0010#overlapping-fragments
+export interface KeyIndex<Value> {
+  after?: Map<unknown, KeyIndex<Value>>;
+  value?: Value;
+}
+
+export function indexAt<Value>(index: KeyIndex<Value>, keys: readonly unknown[]): KeyIndex<Value> {
+  let found = index;
+  for (const key of keys) {
+    const after = (found.after ??= new Map());
+    let next = after.get(key);
+    if (!next) after.set(key, (next = {}));
+    found = next;
+  }
+  return found;
+}
+
+// @ref LLP 0010#overlapping-fragments
+export class DeferUsage {
+  readonly depth: number;
+  scopes?: KeyIndex<SelectionScope>;
+  nested?: DeferUsage[];
+  private readonly skip: DeferUsage | undefined;
+
+  constructor(readonly parent: DeferUsage | undefined) {
+    this.depth = parent ? parent.depth + 1 : 0;
+    const near = parent?.skip;
+    const far = near?.skip;
+    this.skip = far && parent!.depth - near.depth === near.depth - far.depth ? far : parent;
+  }
+
+  within(outer: DeferUsage | undefined): boolean {
+    if (!outer) return true;
+
+    let current: DeferUsage = this;
+    while (current.depth > outer.depth) {
+      current = current.skip!.depth < outer.depth ? current.parent! : current.skip!;
+    }
+    return current === outer;
+  }
+}
+
+// @ref LLP 0010#overlapping-fragments
+export type DeferUsages = Pick<DeferUsage, 'nested'>;
+
+export type FragmentHosts = ReadonlyMap<DeferUsage, DeferUsage | undefined>;
+
+// @ref LLP 0010#overlapping-fragments
+interface ScopeSharing {
+  readonly usages: readonly (DeferUsage | undefined)[];
+  readonly current: readonly DeferUsage[];
+}
+
+export interface OverlapGroup {
+  readonly usages: readonly DeferUsage[];
+  readonly fields: readonly FieldPlan[];
+  readonly failure?: FragmentArgumentError;
+  readonly coordinate?: string;
+}
+
+// @ref LLP 0010#overlapping-fragments
+export interface OverlapSelection {
+  readonly enclosing: readonly DeferUsage[];
+  readonly usages: readonly { readonly usage: DeferUsage; readonly label: string | undefined }[];
+  readonly groups: readonly OverlapGroup[];
+  readonly coerced?: CoercedFragments;
+}
+
+interface CoercedFragments {
+  readonly defers: DeferOutcomeCache | undefined;
+  readonly spreads: FragmentBindings['prepared'];
 }
 
 class DirectSchedule extends WeakMap<SelectionSet, readonly CompiledSelection[]> {
@@ -562,7 +643,7 @@ export function collectFields(
   deferCache?: DeferOutcomeCache,
   stopped?: (pollClock?: boolean) => CollectionStop,
 ): readonly FieldPlan[] {
-  let immediate = inspection?.fields.partition ? scope : undefined;
+  let immediate = inspection?.fields.partition && !scope.sharing ? scope : undefined;
   inspection?.charge(scope.sets.length);
   if (scope instanceof RecipeScope) {
     if (!incremental && !requireKnownFields) {
@@ -775,6 +856,7 @@ export function collectFields(
               )
             : scopeFor(operation.scopes, [target.selectionSet]),
           label: coerced!.label,
+          directive: defer,
         });
       } else {
         if (node.kind === Kind.FragmentSpread) (visited ??= new Set()).add(node.name);
@@ -799,27 +881,86 @@ export function collectFields(
   return fields;
 }
 
+// @ref LLP 0010#overlapping-fragments
+interface SharedSet extends ScopedSet {
+  readonly usage: DeferUsage | undefined;
+}
+
+// @ref LLP 0010#overlapping-fragments
+function sharedSets(
+  { bindings }: OperationPlan,
+  fields: readonly FieldPlan[],
+  usages: readonly (DeferUsage | undefined)[],
+): SharedSet[] {
+  const selected: KeyIndex<Set<DeferUsage | undefined>> = {};
+  const sets: SharedSet[] = [];
+  for (const [index, { children }] of fields.entries()) {
+    if (!children) continue;
+
+    const usage = usages[index];
+    const entries = bindings && entriesFor(bindings, children);
+    for (let index = 0; index < children.sets.length; index++) {
+      const set = children.sets[index];
+      const variables = entries?.[index].variables ?? EMPTY_VALUES;
+      (indexAt(selected, [set, variables]).value ??= new Set()).add(usage);
+      sets.push({ set, variables, usage });
+    }
+  }
+  return sets.filter(
+    ({ set, variables, usage }) =>
+      !usage || !isCovered(usage, indexAt(selected, [set, variables]).value!),
+  );
+}
+
+// @ref LLP 0010#overlapping-fragments
+function sharedScope(
+  { bindings, scopes }: OperationPlan,
+  shared: readonly SharedSet[],
+  current: readonly DeferUsage[],
+  coordinate: string | undefined,
+): SelectionScope {
+  const sets = shared.map(({ set }) => set);
+  const usages = shared.map(({ usage }) => usage);
+  if (current.length < 2 && usages.every(usage => usage === current[0])) {
+    return bindings ? boundScope(bindings, shared, coordinate) : scopeFor(scopes, sets);
+  }
+
+  const owner = usages.find(usage => usage)!;
+  const keys = shared.flatMap(({ set, variables, usage }) => [set, variables, usage]);
+  const known = indexAt((owner.scopes ??= {}), [coordinate, ...current, ...keys]);
+  if (!known.value) {
+    known.value = { sets, coordinate, concrete: new WeakMap(), sharing: { usages, current } };
+    bindings?.scopes.set(known.value, shared);
+  }
+  return known.value;
+}
+
 function mergeFields(
   operation: OperationPlan,
   fields: readonly FieldPlan[],
   incremental: boolean,
+  shared?: { readonly children: SelectionScope | undefined },
 ): FieldPlan {
   const first = fields[0];
-  const mergedNodes = fields.map(field => field.node);
-  const children = first.children
-    ? operation.bindings
-      ? boundScope(
-          operation.bindings,
-          fields.flatMap(field =>
-            field.children ? entriesFor(operation.bindings!, field.children) : [],
-          ),
-          first.coordinate,
-        )
-      : scopeFor(
-          operation.scopes,
-          mergedNodes.flatMap(node => (node.selectionSet ? [node.selectionSet] : [])),
-        )
-    : undefined;
+  const mergedNodes = shared
+    ? fields.flatMap(field => field.mergedNodes ?? field.node)
+    : fields.map(field => field.node);
+  const children = !first.children
+    ? undefined
+    : shared
+      ? shared.children
+      : operation.bindings
+        ? boundScope(
+            operation.bindings,
+            fields.flatMap(field =>
+              field.children ? entriesFor(operation.bindings!, field.children) : [],
+            ),
+            first.coordinate,
+          )
+        : scopeFor(
+            operation.scopes,
+            mergedNodes.flatMap(node => (node.selectionSet ? [node.selectionSet] : [])),
+          );
   const merged = fieldRecord(
     first.node,
     first.definition,
@@ -1022,7 +1163,7 @@ function timeoutFragmentVariables(
   if (!fragment.variables.length) return bindings.variables;
 
   const reused = bindings.prepared?.get(spread)?.get(caller);
-  if (reused) return reused;
+  if (reused && !(reused instanceof FragmentArgumentError)) return reused;
 
   if (!customFragment) {
     const coerced = bindings.inputs
@@ -1232,18 +1373,37 @@ export function collectIncrementalFields(
   type: ObjectType,
   variables: Readonly<Record<string, unknown>>,
   stopped?: (pollClock?: boolean) => CollectionStop,
+  inline = false,
+  coerced?: CoercedFragments,
+  hosts?: FragmentHosts,
+  usages?: DeferUsages,
 ): IncrementalSelection {
   const customDefer = hasCustomDefer(operation);
-  const deferCache: DeferOutcomeCache | undefined = customDefer ? new Map() : undefined;
+  const deferCache = customDefer ? (coerced?.defers ?? new Map()) : undefined;
   const bindings = operation.bindings;
   const temporaryPrepared = bindings !== undefined && !bindings.prepared;
-  if (temporaryPrepared) bindings.prepared = new WeakMap();
+  if (temporaryPrepared) bindings.prepared = coerced?.spreads ?? new WeakMap();
   let stop: CollectionStop;
   const trackStop = stopped
     ? (pollClock = false): CollectionStop => (stop ??= stopped(pollClock))
     : undefined;
   try {
-    const deferred: DeferredSelection[] = [];
+    if (scope.sharing) {
+      const shared =
+        collectOverlap(
+          operation,
+          scope,
+          type,
+          variables,
+          inline,
+          deferCache,
+          trackStop,
+          hosts,
+          usages,
+        ) ?? collectOverlap(operation, scope, type, variables, true, deferCache, trackStop)!;
+      return stop === 'abort' ? { fields: [], deferred: [] } : shared;
+    }
+    const deferred: DeferredSelection[] | undefined = inline ? undefined : [];
     const fields = collectFields(
       operation,
       scope,
@@ -1261,7 +1421,7 @@ export function collectIncrementalFields(
     if (stop === 'abort') return { fields: [], deferred: [] };
     if (stop === 'timeout') {
       return {
-        fields: deferred.length
+        fields: deferred?.length
           ? collectFields(
               operation,
               scope,
@@ -1280,7 +1440,7 @@ export function collectIncrementalFields(
         deferred: [],
       };
     }
-    if (deferred.length === 0) return { fields, deferred };
+    if (!deferred?.length) return { fields, deferred: deferred ?? [] };
 
     const keys = new Set(fields.map(field => field.responseKey));
     const remaining: DeferredSelection[] = [];
@@ -1289,6 +1449,20 @@ export function collectIncrementalFields(
       if (!group.keys.length && !group.hasLiveWork) continue;
       for (const key of group.keys) {
         if (keys.has(key)) {
+          const overlap = collectOverlap(
+            operation,
+            scope,
+            type,
+            variables,
+            false,
+            deferCache,
+            trackStop,
+            undefined,
+            usages,
+          );
+          if (stop === 'abort') return { fields: [], deferred: [] };
+          if (overlap && stop !== 'timeout') return overlap;
+
           const merged = collectFields(
             operation,
             scope,
@@ -1317,6 +1491,248 @@ export function collectIncrementalFields(
   }
 }
 
+const maxOverlapBranches = 64;
+const initialSharing: ScopeSharing = { usages: [undefined], current: [] };
+
+interface OverlapBranch {
+  readonly usage: DeferUsage | undefined;
+  readonly label?: string;
+  readonly scope: SelectionScope;
+}
+
+function overlapBranches(
+  operation: OperationPlan,
+  scope: SelectionScope,
+  sharing: ScopeSharing,
+  hosts: FragmentHosts | undefined,
+): OverlapBranch[] {
+  if (sharing === initialSharing) return [{ usage: undefined, scope }];
+
+  const indexes = new Map<DeferUsage | undefined, number[]>();
+  for (let index = 0; index < sharing.usages.length; index++) {
+    const selected = sharing.usages[index];
+    const usage = selected && hosts ? hosts.get(selected) : selected;
+    const found = indexes.get(usage);
+    if (found) found.push(index);
+    else indexes.set(usage, [index]);
+  }
+
+  const { bindings } = operation;
+  const entries = bindings && entriesFor(bindings, scope);
+  return Array.from(indexes, ([usage, found]) => ({
+    usage,
+    scope: bindings
+      ? boundScope(
+          bindings,
+          found.map(index => entries![index]),
+          scope.coordinate,
+        )
+      : scopeFor(
+          operation.scopes,
+          found.map(index => scope.sets[index]),
+        ),
+  }));
+}
+
+function isCovered(usage: DeferUsage, selected: ReadonlySet<DeferUsage | undefined>): boolean {
+  for (const outer of selected) if (outer !== usage && usage.within(outer)) return true;
+  return false;
+}
+
+function isReferenced(usage: DeferUsage, referenced: readonly DeferUsage[]): boolean {
+  for (const inner of referenced) if (inner.within(usage)) return true;
+  return false;
+}
+
+// @ref LLP 0010#overlapping-fragments
+interface UsageNames {
+  readonly root: DeferUsages;
+  readonly referenced: readonly DeferUsage[];
+  readonly known: Map<DeferUsage, DeferUsage>;
+  readonly numbers: Map<DeferUsage | undefined, number>;
+}
+
+function nameUsage(names: UsageNames, usage: DeferUsage): DeferUsage {
+  const known = names.known.get(usage);
+  if (known) return known;
+
+  const parent = usage.parent && nameUsage(names, usage.parent);
+  const siblings = ((parent ?? names.root).nested ??= []);
+  let number = names.numbers.get(parent) ?? 0;
+  while (siblings[number] && isReferenced(siblings[number], names.referenced)) number++;
+  const name = (siblings[number] ??= new DeferUsage(parent));
+  names.numbers.set(parent, number + 1);
+  names.known.set(usage, name);
+  return name;
+}
+
+function owningUsages(usages: readonly (DeferUsage | undefined)[]): readonly DeferUsage[] {
+  const selected = new Set(usages);
+  const owners: DeferUsage[] = [];
+  if (selected.has(undefined)) return owners;
+  for (const usage of selected) if (!isCovered(usage!, selected)) owners.push(usage!);
+  return owners;
+}
+
+function sameUsages(left: readonly DeferUsage[], right: readonly DeferUsage[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+// @ref LLP 0010#overlapping-fragments
+function collectOverlap(
+  operation: OperationPlan,
+  scope: SelectionScope,
+  type: ObjectType,
+  variables: ValueMap,
+  inline: boolean,
+  deferCache: DeferOutcomeCache | undefined,
+  stopped: ((pollClock?: boolean) => CollectionStop) | undefined,
+  hosts?: FragmentHosts,
+  root: DeferUsages = {},
+): IncrementalSelection | undefined {
+  const sharing = scope.sharing ?? initialSharing;
+  const { current } = sharing;
+  const branches = overlapBranches(operation, scope, sharing, hosts);
+  const existing = branches.length;
+  const enclosing = branches.flatMap(({ usage }) => usage ?? []);
+  const failures: { usage: DeferUsage; failure: FragmentArgumentError; coordinate?: string }[] = [];
+  const grouped: KeyIndex<FieldPlan[]> = {};
+  const slots = new Map<
+    string,
+    { fields: FieldPlan[]; usages: (DeferUsage | undefined)[]; sets?: SharedSet[] }
+  >();
+  const { bindings } = operation;
+  const nested = new Map<
+    Directive,
+    { readonly parent: DeferUsage | undefined; readonly variables: ValueMap | undefined }[]
+  >();
+  if (!inline && existing > maxOverlapBranches) return undefined;
+
+  for (let index = 0; index < branches.length; index++) {
+    const { usage, scope } = branches[index];
+    const deferred: DeferredSelection[] | undefined = inline ? undefined : [];
+    let fields: readonly FieldPlan[];
+    try {
+      fields = collectFields(
+        operation,
+        scope,
+        type,
+        variables,
+        false,
+        deferred,
+        true,
+        undefined,
+        false,
+        false,
+        deferCache,
+        stopped,
+      );
+    } catch (error) {
+      if (!(error instanceof FragmentArgumentError)) throw error;
+      if (!usage || (current.length === 1 && current[0] === usage)) throw error;
+      failures.push({ usage, failure: error, coordinate: scope.coordinate });
+      continue;
+    }
+    if (deferred) {
+      for (const { label, scope, directive } of deferred) {
+        const variables = bindings && entriesFor(bindings, scope)[0].variables;
+        let repeats = nested.get(directive!);
+        if (!repeats) nested.set(directive!, (repeats = []));
+        if (
+          repeats.some(
+            repeat =>
+              (!repeat.parent || usage?.within(repeat.parent)) &&
+              InputPlan.same(operation.schema, repeat.variables, variables),
+          )
+        ) {
+          continue;
+        }
+        repeats.push({ parent: usage, variables });
+        if (branches.length === maxOverlapBranches) return undefined;
+
+        branches.push({ usage: new DeferUsage(usage), label, scope });
+      }
+    }
+    for (const field of fields) {
+      const slot = slots.get(field.responseKey);
+      if (slot) {
+        slot.fields.push(field);
+        slot.usages.push(usage);
+      } else slots.set(field.responseKey, { fields: [field], usages: [usage] });
+    }
+  }
+
+  const referenced = [...enclosing, ...current];
+  const names: UsageNames = {
+    root,
+    referenced,
+    known: new Map(referenced.map(usage => [usage, usage])),
+    numbers: new Map(),
+  };
+  for (const slot of slots.values()) {
+    if (slot.fields.length === 1 || !slot.fields[0].children) continue;
+    slot.sets = sharedSets(operation, slot.fields, slot.usages).map(shared => ({
+      ...shared,
+      usage: shared.usage && nameUsage(names, shared.usage),
+    }));
+  }
+
+  const used = new Set<DeferUsage | undefined>();
+  const groups: OverlapGroup[] = [];
+  for (const { usage, failure, coordinate } of failures) {
+    const name = nameUsage(names, usage);
+    groups.push({ usages: [name], fields: [], failure, coordinate });
+    used.add(name);
+  }
+
+  const fields: FieldPlan[] = [];
+  for (const slot of slots.values()) {
+    slot.usages = slot.usages.map(usage => usage && nameUsage(names, usage));
+    let field = slot.fields[0];
+    const usages = slot.fields.length === 1 && !slot.usages[0] ? [] : owningUsages(slot.usages);
+    if (slot.fields.length > 1) {
+      const { coordinate } = field;
+      const children =
+        slot.sets && sharedScope(operation, slot.sets, usages, bindings && coordinate);
+      for (const usage of children?.sharing?.usages ?? []) used.add(usage);
+      field = mergeFields(operation, slot.fields, true, { children });
+    }
+    if (sameUsages(usages, current)) {
+      fields.push(field);
+      continue;
+    }
+    for (const usage of usages) used.add(usage);
+    const group = indexAt(grouped, usages);
+    if (group.value) group.value.push(field);
+    else groups.push({ usages, fields: (group.value = [field]) });
+  }
+
+  const usages: { usage: DeferUsage; label: string | undefined }[] = [];
+  for (let index = branches.length - 1; index >= existing; index--) {
+    const { label } = branches[index];
+    const usage = nameUsage(names, branches[index].usage!);
+    if (!used.has(usage)) continue;
+    used.add(usage.parent);
+    usages.push({ usage, label });
+  }
+
+  usages.reverse();
+  return usages.length || groups.length
+    ? {
+        fields,
+        deferred: [],
+        overlap: {
+          enclosing,
+          usages,
+          groups,
+          coerced: { defers: deferCache, spreads: bindings?.prepared },
+        },
+      }
+    : { fields, deferred: [] };
+}
+
 interface ScopedSet {
   readonly set: SelectionSet;
   readonly variables: ValueMap;
@@ -1328,7 +1744,7 @@ export interface FragmentBindings {
   readonly inputs: InputPlan;
   scopes: WeakMap<SelectionScope, readonly ScopedSet[]>;
   fields: WeakMap<FieldPlan, ValueMap>;
-  prepared?: WeakMap<FragmentSpread, WeakMap<ValueMap, ValueMap>>;
+  prepared?: WeakMap<FragmentSpread, WeakMap<ValueMap, ValueMap | FragmentArgumentError>>;
   shared?: WeakMap<Fragment, SharedBinding>;
 }
 
@@ -1443,6 +1859,7 @@ function fragmentVariables(
 
   let prepared = bindings.prepared?.get(spread);
   const reused = prepared?.get(caller);
+  if (reused instanceof FragmentArgumentError) throw reused;
   if (reused) return reused;
 
   const plan = stopped
@@ -1461,7 +1878,12 @@ function fragmentVariables(
     if (stop === 'timeout') {
       return timeoutFragmentVariables(operation, spread, fragment, caller, true);
     }
-    throw new FragmentArgumentError(result.error);
+    const failure = new FragmentArgumentError(result.error);
+    if (bindings.prepared) {
+      if (!prepared) bindings.prepared.set(spread, (prepared = new WeakMap()));
+      prepared.set(caller, failure);
+    }
+    throw failure;
   }
 
   const shared = bindings.shared && sharedBinding(bindings.shared, fragment, result.value);

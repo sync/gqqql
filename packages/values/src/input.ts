@@ -363,7 +363,7 @@ class FragmentScope {
   private visible?: ValueMap;
 
   constructor(
-    readonly declared: ReadonlySet<string>,
+    readonly declared: ReadonlyMap<string, TypeRef>,
     readonly operation: ValueMap,
     readonly locals: ValueMap,
   ) {}
@@ -372,7 +372,9 @@ class FragmentScope {
   record(): ValueMap {
     if (this.visible) return this.visible;
     const values = Object.assign(map(), this.operation, this.locals);
-    for (const name of this.declared) if (!Object.hasOwn(this.locals, name)) delete values[name];
+    for (const name of this.declared.keys()) {
+      if (!Object.hasOwn(this.locals, name)) delete values[name];
+    }
     return (this.visible = finishInput(values));
   }
 }
@@ -380,7 +382,7 @@ class FragmentScope {
 // @ref LLP 0009#field-plans
 export class InputPlan {
   private programs?: WeakMap<Field | FragmentSpread | VariableDefinition, Program>;
-  private declarations?: WeakMap<readonly VariableDefinition[], ReadonlySet<string>>;
+  private declarations?: WeakMap<readonly VariableDefinition[], ReadonlyMap<string, TypeRef>>;
 
   constructor(
     readonly scalars?: CoercionOptions['scalars'],
@@ -395,7 +397,10 @@ export class InputPlan {
     const declarations = (this.declarations ??= new WeakMap());
     let names = declarations.get(definitions);
     if (!names) {
-      declarations.set(definitions, (names = new Set(definitions.map(variable => variable.name))));
+      declarations.set(
+        definitions,
+        (names = new Map(definitions.map(({ name, type }) => [name, type]))),
+      );
     }
     return new FragmentScope(names, operation, locals);
   }
@@ -405,6 +410,60 @@ export class InputPlan {
       return own(variables.declared.has(name) ? variables.locals : variables.operation, name);
     }
     return own(variables, name);
+  }
+
+  // @ref LLP 0017#fragment-argument-semantics
+  static same(schema: Schema, left: ValueMap | undefined, right: ValueMap | undefined): boolean {
+    if (left === right) return true;
+    if (
+      !(left instanceof FragmentScope && right instanceof FragmentScope) ||
+      left.declared !== right.declared ||
+      left.operation !== right.operation
+    ) {
+      return false;
+    }
+
+    const compared: [type: TypeRef, left: unknown, right: unknown][] = [];
+    const compareSlot = (name: string, type: TypeRef, a: ValueMap, b: ValueMap) => {
+      compared.push([type, own(a, name), own(b, name)]);
+      return Object.hasOwn(a, name) === Object.hasOwn(b, name);
+    };
+    for (const [name, type] of left.declared) {
+      if (!compareSlot(name, type, left.locals, right.locals)) return false;
+    }
+
+    const seen = new Map<unknown, Map<unknown, Set<unknown>>>();
+    for (let next = compared.pop(); next; next = compared.pop()) {
+      const [type, a, b] = next;
+      if (Object.is(a, b)) continue;
+      if (a == null || b == null) return false;
+
+      const nullable = nullableType(type);
+      const list = nullable.kind === Kind.ListType ? nullable : undefined;
+      const named = list ? undefined : inputType(schema, nullable);
+      const composite = named?.kind === Kind.InputObjectType ? named : list;
+      if (!composite) return false;
+
+      let partners = seen.get(a);
+      if (!partners) seen.set(a, (partners = new Map()));
+      const types = partners.get(b);
+      if (types?.has(composite)) continue;
+      if (types) types.add(composite);
+      else partners.set(b, new Set([composite]));
+
+      if (composite.kind === Kind.ListType) {
+        const items = a as readonly unknown[];
+        const others = b as readonly unknown[];
+        if (items.length !== others.length) return false;
+        for (let i = 0; i < items.length; i++) compared.push([composite.type, items[i], others[i]]);
+      } else {
+        for (const field of composite.fields) {
+          if (!compareSlot(field.name, field.type, a as ValueMap, b as ValueMap)) return false;
+        }
+      }
+    }
+
+    return true;
   }
 
   program(owner: Field | FragmentSpread | VariableDefinition): Program {

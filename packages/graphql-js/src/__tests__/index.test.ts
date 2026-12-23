@@ -1275,7 +1275,7 @@ test('converts initial and completed incremental errors to GraphQLError', async 
   expect(error?.path).toEqual(['row', 'required']);
 });
 
-test('keeps announced paths stable when a deferred error closes a sibling stream', async () => {
+test('keeps announced paths stable when a deferred error settles beside a sibling stream', async () => {
   const schema = buildSchema('type Query { row: Row } type Row { items: [Int], required: Int! }');
   const released = vi.fn();
   const args = {
@@ -1303,11 +1303,15 @@ test('keeps announced paths stable when a deferred error closes a sibling stream
     { id: '1', path: ['row', 'items'] },
   ]);
   Object.assign(initial.data?.row ?? {}, { items: ['changed'] });
-  const final = await result.subsequentResults.next();
-  expect(final.value).toMatchObject({
-    hasNext: false,
-    completed: [{ id: '0', errors: [{ path: ['row', 'required'] }] }, { id: '1' }],
-  });
+  const frames = [];
+  for await (const frame of result.subsequentResults) frames.push(frame);
+  expect(frames.flatMap(frame => frame.incremental ?? [])).toEqual([
+    { id: '1', subPath: [1], items: [2] },
+  ]);
+  expect(frames.flatMap(frame => frame.completed ?? [])).toMatchObject([
+    { id: '0', errors: [{ path: ['row', 'required'] }] },
+    { id: '1' },
+  ]);
   expect(initial.pending).toEqual([
     { id: '0', path: ['row'] },
     { id: '1', path: ['row', 'items'] },

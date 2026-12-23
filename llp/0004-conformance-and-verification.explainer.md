@@ -225,9 +225,17 @@ shrink toward shorter legal paths. Use the usual replay and trace commands, for 
   iterables and loaders, non-null bubbling and disconnects.
 - [IncrementalLifecycle](../verification/bounds/incremental-lifecycle-schedules.mjs)
   runs `IncrementalLifecycle.tla` over sibling `@defer` and `@stream` units in
-  both announcement orders, checking synchronous defer invalidation, flush
-  window timers, early `return()`, deadline expiry and `maxFieldErrors`
-  termination.
+  both selection orders, checking that the stream keeps its outcome beside a
+  failed defer, flush window timers, early `return()`, deadline expiry and
+  `maxFieldErrors` termination.
+- [IncrementalPublish](../verification/bounds/incremental-publish-schedules.mjs)
+  replays `IncrementalPublish.tla` one action at a time and compares each
+  payload with the model's transition: announced and completed IDs, delivered
+  data, contained failures and folded timeouts.
+  The projection leaves out schedules the scheduler cannot produce: a failure
+  held back while a read waits, a parent that times out behind an armed flush
+  window, separate payloads for units that are ready together, and bounded
+  streams that settle between reads.
 
 Use the default `traversal: 'paths'` to enumerate complete acyclic schedules.
 For cyclic projections, set `traversal: 'pairs'` and provide a driver that
@@ -395,7 +403,7 @@ membership such as the running subscription set to the model checker.
 - [Incremental execution](../verification/bounds/execution-stream.mjs) checks
   [publication](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
   around the 64-item batch limit. Check item and source failures, cursor closure,
-  pruning beneath a failed defer and completion of sibling streams in the payload
+  streams that read on beside a failed defer and completion of sibling streams in the payload
   that reports a deferred timeout.
 - [Subscription reads](../verification/bounds/subscription.mjs) vary the order of
   event completion. Check [serialized pulls](0009-execution.guide.md#subscription-source-failures),

@@ -216,13 +216,14 @@ These are environment obligations outside the scheduler's control.
 
 - prose-only
 
-### Incremental invalidation
+### Incremental containment
 
-[Pruning and timeout](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
-block invalidated stream work, preserve lookahead failures, fold only valid
-settled work and release the flush window.
+[Failure and timeout](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
+stay within their unit. Cancelled reads run no resolvers, settled streams keep
+their outcome, lookahead failures survive, only settled work folds and the
+flush window releases.
 
-- `IncrementalLifecycle.tla INVARIANT NoBlockedStreamStart NoPrunedStreamExecution NoDroppedLookaheadFatal PreservesSettledStreamOnTimeout FoldsSettledChildrenOnTimeout NoFoldAfterStreamInvalidation FlushWindowBounded`
+- `IncrementalLifecycle.tla INVARIANT NoCancelledStreamExecution NoDroppedLookaheadFatal PreservesSettledStream FoldsSettledChildrenOnTimeout NoFoldAfterStreamFailure FlushWindowBounded`
 
 ### Incremental termination
 
@@ -238,12 +239,23 @@ Under weak fairness delivery terminates.
 [Nested publication](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
 keeps pending reservations within `maxPendingIncremental`, dynamically inlines
 overflow defers and bounded streams while rejecting unbounded overflow streams,
-hides staged children until their parent publishes, prunes staged and buffered
-children on parent null-bubbling, folds staged children on deadline expiry and
-closes stream cursors under fair completion.
+hides staged children until their parent publishes, drops the staged children of
+a failed parent, delivers every unit that settled beside a failure, folds staged
+children on deadline expiry and closes stream cursors under fair completion.
 
-- `IncrementalPublish.tla INVARIANT PendingWithinCap ReservationBalanced OverflowInlinesOrRejects StagedHiddenUntilParentPublishes NoChildAnnouncedAfterParentInvalidation NoBufferedStreamAfterPrune DeadlineFoldsStagedChildren CursorClosedAtEnd`
+- `IncrementalPublish.tla INVARIANT PendingWithinCap ReservationBalanced OverflowInlinesOrRejects StagedHiddenUntilParentPublishes NoChildAnnouncedAfterParentFailure FailureStaysInItsUnit DeadlineFoldsStagedChildren CursorClosedAtEnd`
 - `IncrementalPublish.tla PROPERTY EventuallyDone`
+
+### Incremental overlap
+
+[Overlapping fragments](0010-incremental-delivery.guide.md#overlapping-fragments)
+share each field they both select. It runs once, arrives with or before the
+first completed fragment that selects it and survives until its last live
+fragment fails. Nested fragments stay hidden until their parent completes and
+are skipped when nothing is left to deliver.
+
+- `IncrementalOverlap.tla INVARIANT SharedFieldsRunOnce SharedFieldsArriveOnce CompletedFragmentsAreWhole FailureKeepsSharedWork FailedFieldsNeverArrive NestedFragmentsWaitForTheirParent CoveredFragmentsStayHidden`
+- `IncrementalOverlap.tla PROPERTY EveryFragmentSettles`
 
 ### Stream batch boundary
 

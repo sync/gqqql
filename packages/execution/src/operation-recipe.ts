@@ -804,6 +804,11 @@ function buildOperationRecipe(
     }
     if (collectIncremental) {
       const partitioned = collectIncremental(operation, scope, type, EMPTY_VALUES);
+      // @ref LLP 0010#overlapping-fragments
+      if (partitioned.overlap) {
+        policyFree = false;
+        continue;
+      }
       const incFields = bakeFields(partitioned.fields);
       if (!incFields) return;
 

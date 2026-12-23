@@ -1,7 +1,7 @@
 ---- MODULE IncrementalLifecycle ----
 EXTENDS Integers, FiniteSets, TLC
 
-\* LLP 0010 and LLP 0012. Contract for concurrent invalidation, pruned async
+\* LLP 0010 and LLP 0012. Contract for contained failures, cancelled async
 \* stream reads, lookahead fatal propagation, deadline folding, flush-window
 \* release, and execution limit termination in packages/execution/src/incremental.ts.
 \* fieldErrorLimit abstracts maxFieldErrors, maxNestedListExpansion and maxResponseNodes.
@@ -15,7 +15,6 @@ VARIABLES
   returnedEarly,
   wirePatchAfterLimit,
   wireChildAfterLimit,
-  streamFirst,
   demand,
   started,
   aborted,
@@ -27,12 +26,10 @@ VARIABLES
   deferTimedOutWithChild,
   streamState,
   streamInFlight,
-  streamPruned,
   streamSettledCleanEnd,
   streamSettledSourceErr,
-  streamBatchInvalidated,
-  streamStartedWhileBlocked,
-  streamResolversAfterPrune,
+  streamBatchFailed,
+  streamResolversAfterCancel,
   otherState,
   cursorOpen,
   wireDone,
@@ -51,7 +48,6 @@ Vars == <<
   returnedEarly,
   wirePatchAfterLimit,
   wireChildAfterLimit,
-  streamFirst,
   demand,
   started,
   aborted,
@@ -63,12 +59,10 @@ Vars == <<
   deferTimedOutWithChild,
   streamState,
   streamInFlight,
-  streamPruned,
   streamSettledCleanEnd,
   streamSettledSourceErr,
-  streamBatchInvalidated,
-  streamStartedWhileBlocked,
-  streamResolversAfterPrune,
+  streamBatchFailed,
+  streamResolversAfterCancel,
   otherState,
   cursorOpen,
   wireDone,
@@ -87,17 +81,14 @@ HasReady == DeferReady \/ StreamBuffered \/ OtherReady
 
 DeferSettled == deferState \in {"ok", "fail", "timeout", "published", "limitCompleted"}
 StreamSettled ==
-  streamState \in {"bufEmptyEnd", "bufSourceErr", "bufItemWithChild", "bufFailedBatchWithChild", "pruned", "published", "limitCompleted"}
+  streamState \in {"bufEmptyEnd", "bufSourceErr", "bufItemWithChild", "bufFailedBatchWithChild", "published", "limitCompleted"}
 OtherSettled == otherState \in {"ok", "published", "limitCompleted"}
 AllActiveSettled == DeferSettled /\ StreamSettled /\ OtherSettled
 
-HasInvalidatingFailure ==
+HasFailure ==
   deferState = "fail" \/
   deferState = "timeout" \/
   streamState \in {"bufSourceErr", "bufFailedBatchWithChild"}
-
-BlockedByDefer ==
-  ~streamFirst /\ deferState \in {"queued", "running", "fail"}
 
 Init ==
   /\ initialState = "running"
@@ -108,7 +99,6 @@ Init ==
   /\ returnedEarly = FALSE
   /\ wirePatchAfterLimit = FALSE
   /\ wireChildAfterLimit = FALSE
-  /\ streamFirst \in BOOLEAN
   /\ demand = FALSE
   /\ started = FALSE
   /\ aborted = FALSE
@@ -120,12 +110,10 @@ Init ==
   /\ deferTimedOutWithChild = FALSE
   /\ streamState = "queued"
   /\ streamInFlight = FALSE
-  /\ streamPruned = FALSE
   /\ streamSettledCleanEnd = FALSE
   /\ streamSettledSourceErr = FALSE
-  /\ streamBatchInvalidated = FALSE
-  /\ streamStartedWhileBlocked = FALSE
-  /\ streamResolversAfterPrune = FALSE
+  /\ streamBatchFailed = FALSE
+  /\ streamResolversAfterCancel = FALSE
   /\ otherState = "queued"
   /\ cursorOpen = TRUE
   /\ wireDone = FALSE
@@ -142,11 +130,11 @@ InitialEmit ==
   /\ pendingIds' = {"defer", "stream", "other"}
   /\ UNCHANGED <<
        fieldErrorLimit, stageCancelled, returnedEarly, wirePatchAfterLimit,
-       wireChildAfterLimit, streamFirst, demand, started, aborted, deadline,
-       flushState, fatal, deferState, deferRejected, deferTimedOutWithChild,
-       streamState, streamInFlight, streamPruned, streamSettledCleanEnd,
-       streamSettledSourceErr, streamBatchInvalidated, streamStartedWhileBlocked,
-       streamResolversAfterPrune, otherState, cursorOpen, wireDone,
+       wireChildAfterLimit, demand, started, aborted, deadline, flushState,
+       fatal, deferState, deferRejected, deferTimedOutWithChild,
+       streamState, streamInFlight, streamSettledCleanEnd,
+       streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, cursorOpen, wireDone,
        wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
        wireDeferChildFolded, wireStreamChildFolded
      >>
@@ -162,12 +150,11 @@ TripFieldErrorLimitPreInitial ==
   /\ wireDone' = TRUE
   /\ pendingIds' = {}
   /\ UNCHANGED <<
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
-       streamFirst, demand, started, deadline, flushState, fatal, deferState,
-       deferRejected, deferTimedOutWithChild, streamState, streamInFlight,
-       streamPruned, streamSettledCleanEnd, streamSettledSourceErr,
-       streamBatchInvalidated, streamStartedWhileBlocked,
-       streamResolversAfterPrune, otherState, wireStreamTimedOut,
+       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, demand,
+       started, deadline, flushState, fatal, deferState, deferRejected,
+       deferTimedOutWithChild, streamState, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, wireStreamTimedOut,
        wireStreamCleanEnd, wireStreamSourceErr, wireDeferChildFolded,
        wireStreamChildFolded
      >>
@@ -181,13 +168,13 @@ TripFieldErrorLimitPostInitial ==
   /\ cursorOpen' = FALSE
   /\ UNCHANGED <<
        initialState, streamOpened, pendingIds, returnedEarly,
-       wirePatchAfterLimit, wireChildAfterLimit, streamFirst, demand, started,
-       aborted, deadline, fatal, deferState, deferRejected,
-       deferTimedOutWithChild, streamState, streamInFlight, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-       wireDone, wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
-       wireDeferChildFolded, wireStreamChildFolded
+       wirePatchAfterLimit, wireChildAfterLimit, demand, started, aborted,
+       deadline, fatal, deferState, deferRejected, deferTimedOutWithChild,
+       streamState, streamInFlight, streamSettledCleanEnd,
+       streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, wireDone, wireStreamTimedOut,
+       wireStreamCleanEnd, wireStreamSourceErr, wireDeferChildFolded,
+       wireStreamChildFolded
      >>
 
 Request ==
@@ -197,28 +184,28 @@ Request ==
         /\ started' = TRUE
         /\ UNCHANGED <<
              initialState, streamOpened, fieldErrorLimit, stageCancelled,
-             pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
-             streamFirst, aborted, deadline, flushState, fatal, deferState,
-             deferRejected, deferTimedOutWithChild, streamState, streamInFlight,
-             streamPruned, streamSettledCleanEnd, streamSettledSourceErr,
-             streamBatchInvalidated, streamStartedWhileBlocked,
-             streamResolversAfterPrune, otherState, cursorOpen, wireDone,
-             wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
-             wireDeferChildFolded, wireStreamChildFolded
+             pendingIds, returnedEarly, wirePatchAfterLimit,
+             wireChildAfterLimit, aborted, deadline, flushState, fatal,
+             deferState, deferRejected, deferTimedOutWithChild, streamState,
+             streamInFlight, streamSettledCleanEnd, streamSettledSourceErr,
+             streamBatchFailed, streamResolversAfterCancel, otherState,
+             cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
+             wireStreamSourceErr, wireDeferChildFolded,
+             wireStreamChildFolded
            >>
      \/ /\ aborted /\ fatal = "stored"
         /\ fatal' = "delivered"
         /\ wireDone' = TRUE
         /\ UNCHANGED <<
              initialState, streamOpened, fieldErrorLimit, stageCancelled,
-             pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
-             streamFirst, demand, started, aborted, deadline, flushState,
-             deferState, deferRejected, deferTimedOutWithChild, streamState,
-             streamInFlight, streamPruned, streamSettledCleanEnd,
-             streamSettledSourceErr, streamBatchInvalidated,
-             streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-             cursorOpen, wireStreamTimedOut, wireStreamCleanEnd,
-             wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+             pendingIds, returnedEarly, wirePatchAfterLimit,
+             wireChildAfterLimit, demand, started, aborted, deadline,
+             flushState, deferState, deferRejected, deferTimedOutWithChild,
+             streamState, streamInFlight, streamSettledCleanEnd,
+             streamSettledSourceErr, streamBatchFailed,
+             streamResolversAfterCancel, otherState, cursorOpen,
+             wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+             wireDeferChildFolded, wireStreamChildFolded
            >>
 
 Return ==
@@ -235,13 +222,12 @@ Return ==
   /\ wireDone' = TRUE
   /\ UNCHANGED <<
        initialState, streamOpened, fieldErrorLimit, pendingIds,
-       wirePatchAfterLimit, wireChildAfterLimit, streamFirst, started, deadline,
+       wirePatchAfterLimit, wireChildAfterLimit, started, deadline,
        deferState, deferRejected, deferTimedOutWithChild, streamState,
-       streamInFlight, streamPruned, streamSettledCleanEnd,
-       streamSettledSourceErr, streamBatchInvalidated, streamStartedWhileBlocked,
-       streamResolversAfterPrune, otherState, wireStreamTimedOut,
-       wireStreamCleanEnd, wireStreamSourceErr, wireDeferChildFolded,
-       wireStreamChildFolded
+       streamInFlight, streamSettledCleanEnd, streamSettledSourceErr,
+       streamBatchFailed, streamResolversAfterCancel, otherState,
+       wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+       wireDeferChildFolded, wireStreamChildFolded
      >>
 
 StartDeferA ==
@@ -250,14 +236,14 @@ StartDeferA ==
   /\ deferState = "queued"
   /\ deferState' = "running"
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, deadline, flushState, fatal, deferRejected,
-       deferTimedOutWithChild, streamState, streamInFlight, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-       cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-       wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+       deferTimedOutWithChild, streamState, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, cursorOpen, wireDone,
+       wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+       wireDeferChildFolded, wireStreamChildFolded
      >>
 
 StartOther ==
@@ -266,13 +252,12 @@ StartOther ==
   /\ otherState = "queued"
   /\ otherState' = "running"
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, deadline, flushState, fatal, deferState,
        deferRejected, deferTimedOutWithChild, streamState, streamInFlight,
-       streamPruned, streamSettledCleanEnd, streamSettledSourceErr,
-       streamBatchInvalidated, streamStartedWhileBlocked,
-       streamResolversAfterPrune, cursorOpen, wireDone, wireStreamTimedOut,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, cursorOpen, wireDone, wireStreamTimedOut,
        wireStreamCleanEnd, wireStreamSourceErr, wireDeferChildFolded,
        wireStreamChildFolded
      >>
@@ -281,17 +266,15 @@ StartStream ==
   /\ initialState = "emitted"
   /\ ~aborted /\ ~deadline /\ ~fieldErrorLimit /\ (demand \/ started)
   /\ streamState = "queued" /\ ~streamInFlight
-  /\ ~BlockedByDefer
   /\ streamState' = "reading"
   /\ streamInFlight' = TRUE
-  /\ streamStartedWhileBlocked' = (streamStartedWhileBlocked \/ BlockedByDefer)
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, deadline, flushState, fatal, deferState,
-       deferRejected, deferTimedOutWithChild, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamResolversAfterPrune, otherState, cursorOpen, wireDone,
+       deferRejected, deferTimedOutWithChild, streamSettledCleanEnd,
+       streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, cursorOpen, wireDone,
        wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
        wireDeferChildFolded, wireStreamChildFolded
      >>
@@ -313,10 +296,9 @@ SettleDeferA(outcome) ==
        /\ UNCHANGED <<
             initialState, streamOpened, fieldErrorLimit, pendingIds,
             returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
-            streamFirst, started, deadline, deferTimedOutWithChild, streamState,
-            streamInFlight, streamPruned, streamSettledCleanEnd,
-            streamSettledSourceErr, streamBatchInvalidated,
-            streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
+            started, deadline, deferTimedOutWithChild, streamState,
+            streamInFlight, streamSettledCleanEnd, streamSettledSourceErr,
+            streamBatchFailed, streamResolversAfterCancel, otherState,
             wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
             wireDeferChildFolded, wireStreamChildFolded
           >>
@@ -327,13 +309,13 @@ SettleDeferA(outcome) ==
           /\ UNCHANGED <<
                initialState, streamOpened, fieldErrorLimit, stageCancelled,
                pendingIds, returnedEarly, wirePatchAfterLimit,
-               wireChildAfterLimit, streamFirst, demand, started, aborted,
-               deadline, fatal, deferRejected, deferTimedOutWithChild,
-               streamState, streamInFlight, streamPruned, streamSettledCleanEnd,
-               streamSettledSourceErr, streamBatchInvalidated,
-               streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-               cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-               wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+               wireChildAfterLimit, demand, started, aborted, deadline,
+               fatal, deferRejected, deferTimedOutWithChild, streamState,
+               streamInFlight, streamSettledCleanEnd,
+               streamSettledSourceErr, streamBatchFailed,
+               streamResolversAfterCancel, otherState, cursorOpen, wireDone,
+               wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+               wireDeferChildFolded, wireStreamChildFolded
              >>
 
 SettleOther ==
@@ -342,14 +324,14 @@ SettleOther ==
   /\ otherState' = "ok"
   /\ flushState' = IF DeferSettled /\ StreamSettled THEN "idle" ELSE flushState
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, deadline, fatal, deferState, deferRejected,
-       deferTimedOutWithChild, streamState, streamInFlight, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamStartedWhileBlocked, streamResolversAfterPrune, cursorOpen,
-       wireDone, wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
-       wireDeferChildFolded, wireStreamChildFolded
+       deferTimedOutWithChild, streamState, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, cursorOpen, wireDone, wireStreamTimedOut,
+       wireStreamCleanEnd, wireStreamSourceErr, wireDeferChildFolded,
+       wireStreamChildFolded
      >>
 
 SettleStream(outcome) ==
@@ -357,65 +339,66 @@ SettleStream(outcome) ==
   /\ streamInFlight
   /\ outcome \in {"bufEmptyEnd", "bufSourceErr", "bufItemWithChild", "bufFailedBatchWithChild"}
   /\ streamInFlight' = FALSE
-  /\ IF aborted \/ fieldErrorLimit \/ streamState = "pruned" THEN
+  /\ IF aborted \/ fieldErrorLimit THEN
        UNCHANGED <<
-         initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-         returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
-         demand, started, aborted, deadline, flushState, fatal, deferState,
-         deferRejected, deferTimedOutWithChild, streamState, streamPruned,
-         streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-         streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-         cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-         wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+         initialState, streamOpened, fieldErrorLimit, stageCancelled,
+         pendingIds, returnedEarly, wirePatchAfterLimit,
+         wireChildAfterLimit, demand, started, aborted, deadline,
+         flushState, fatal, deferState, deferRejected,
+         deferTimedOutWithChild, streamState, streamSettledCleanEnd,
+         streamSettledSourceErr, streamBatchFailed,
+         streamResolversAfterCancel, otherState, cursorOpen, wireDone,
+         wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+         wireDeferChildFolded, wireStreamChildFolded
        >>
      ELSE
        LET terminal == outcome \in {"bufEmptyEnd", "bufSourceErr", "bufFailedBatchWithChild"}
-           invalidating == outcome \in {"bufSourceErr", "bufFailedBatchWithChild"}
+           failing == outcome \in {"bufSourceErr", "bufFailedBatchWithChild"}
            allSettled == DeferSettled /\ OtherSettled
        IN /\ streamState' = outcome
           /\ cursorOpen' = IF terminal THEN FALSE ELSE cursorOpen
           /\ streamSettledCleanEnd' = (streamSettledCleanEnd \/ outcome = "bufEmptyEnd")
           /\ streamSettledSourceErr' = (streamSettledSourceErr \/ outcome = "bufSourceErr")
-          /\ flushState' = IF invalidating \/ allSettled THEN "idle" ELSE flushState
+          /\ flushState' = IF failing \/ allSettled THEN "idle" ELSE flushState
           /\ UNCHANGED <<
                initialState, streamOpened, fieldErrorLimit, stageCancelled,
                pendingIds, returnedEarly, wirePatchAfterLimit,
-               wireChildAfterLimit, streamFirst, demand, started, aborted,
-               deadline, fatal, deferState, deferRejected,
-               deferTimedOutWithChild, streamPruned, streamBatchInvalidated,
-               streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
+               wireChildAfterLimit, demand, started, aborted, deadline,
+               fatal, deferState, deferRejected, deferTimedOutWithChild,
+               streamBatchFailed, streamResolversAfterCancel, otherState,
                wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-               wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+               wireStreamSourceErr, wireDeferChildFolded,
+               wireStreamChildFolded
              >>
 
 ArmFlushWindow ==
   /\ initialState = "emitted"
   /\ ~aborted /\ ~fieldErrorLimit /\ demand /\ ~deadline /\ flushState = "idle"
-  /\ HasReady /\ ~AllActiveSettled /\ ~HasInvalidatingFailure
+  /\ HasReady /\ ~AllActiveSettled /\ ~HasFailure
   /\ flushState' = "armed"
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, deadline, fatal, deferState, deferRejected,
-       deferTimedOutWithChild, streamState, streamInFlight, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-       cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-       wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+       deferTimedOutWithChild, streamState, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, cursorOpen, wireDone,
+       wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+       wireDeferChildFolded, wireStreamChildFolded
      >>
 
 FlushFire ==
   /\ flushState = "armed"
   /\ flushState' = "fired"
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, deadline, fatal, deferState, deferRejected,
-       deferTimedOutWithChild, streamState, streamInFlight, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-       cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-       wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+       deferTimedOutWithChild, streamState, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, cursorOpen, wireDone,
+       wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+       wireDeferChildFolded, wireStreamChildFolded
      >>
 
 DeadlineExpire ==
@@ -424,42 +407,37 @@ DeadlineExpire ==
   /\ deadline' = TRUE
   /\ flushState' = "idle"
   /\ UNCHANGED <<
-       initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,
-       returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,
+       initialState, streamOpened, fieldErrorLimit, stageCancelled,
+       pendingIds, returnedEarly, wirePatchAfterLimit, wireChildAfterLimit,
        demand, started, aborted, fatal, deferState, deferRejected,
-       deferTimedOutWithChild, streamState, streamInFlight, streamPruned,
-       streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,
-       streamStartedWhileBlocked, streamResolversAfterPrune, otherState,
-       cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,
-       wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
+       deferTimedOutWithChild, streamState, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, otherState, cursorOpen, wireDone,
+       wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,
+       wireDeferChildFolded, wireStreamChildFolded
      >>
 
 Publish ==
   /\ initialState = "emitted"
   /\ ~aborted /\ ~fieldErrorLimit /\ demand /\ ~deadline /\ flushState # "armed" /\ HasReady
-  /\ LET invalidatesMe == deferState = "fail"
-         deferTimed == deferState = "timeout"
-         pruneStream == invalidatesMe /\ streamState \notin {"published", "pruned"}
-         publishStream == ~invalidatesMe /\ StreamBuffered
+  /\ LET deferTimed == deferState = "timeout"
+         publishStream == StreamBuffered
          nextDefer == IF DeferReady THEN "published" ELSE deferState
-         nextStream == IF pruneStream THEN "pruned"
-                       ELSE IF publishStream THEN "published"
-                       ELSE streamState
+         nextStream == IF publishStream THEN "published" ELSE streamState
          nextOther == IF OtherReady THEN "published" ELSE otherState
          nextPending ==
            {id \in pendingIds :
              /\ ~(id = "defer" /\ nextDefer = "published")
-             /\ ~(id = "stream" /\ nextStream \in {"published", "pruned"})
+             /\ ~(id = "stream" /\ nextStream = "published")
              /\ ~(id = "other" /\ nextOther = "published")}
          done == nextDefer = "published" /\
-                 nextStream \in {"published", "pruned"} /\
+                 nextStream = "published" /\
                  nextOther = "published"
      IN /\ deferState' = nextDefer
         /\ streamState' = nextStream
         /\ otherState' = nextOther
         /\ pendingIds' = nextPending
-        /\ streamPruned' = (streamPruned \/ pruneStream)
-        /\ cursorOpen' = IF pruneStream \/ publishStream \/ done THEN FALSE ELSE cursorOpen
+        /\ cursorOpen' = IF publishStream \/ done THEN FALSE ELSE cursorOpen
         /\ deferTimedOutWithChild' = (deferTimedOutWithChild \/ deferTimed)
         /\ wireDeferChildFolded' = (wireDeferChildFolded \/ deferTimed)
         /\ wireStreamCleanEnd' = (wireStreamCleanEnd \/ (publishStream /\ streamState = "bufEmptyEnd"))
@@ -473,32 +451,28 @@ Publish ==
         /\ stageCancelled' = (stageCancelled \/ done)
         /\ UNCHANGED <<
              initialState, streamOpened, fieldErrorLimit, returnedEarly,
-             streamFirst, started, deadline, fatal, deferRejected,
-             streamInFlight, streamSettledCleanEnd, streamSettledSourceErr,
-             streamBatchInvalidated, streamStartedWhileBlocked,
-             streamResolversAfterPrune, wireStreamTimedOut, wireStreamChildFolded
+             started, deadline, fatal, deferRejected, streamInFlight,
+             streamSettledCleanEnd, streamSettledSourceErr,
+             streamBatchFailed, streamResolversAfterCancel,
+             wireStreamTimedOut, wireStreamChildFolded
            >>
 
 CompleteTimedOut ==
   /\ initialState = "emitted"
   /\ ~aborted /\ ~fieldErrorLimit /\ demand /\ deadline /\ ~wireDone
-  /\ LET invalidatesMe == deferState = "fail"
-         deferHasChild == deferState \in {"ok", "timeout"}
-         streamActive == streamState \notin {"published", "pruned"}
-         pruneStream == invalidatesMe /\ streamActive
-         drainStream == ~invalidatesMe /\ streamActive
+  /\ LET deferHasChild == deferState \in {"ok", "timeout"}
+         drainStream == streamState # "published"
          batchInv == drainStream /\ streamState = "bufFailedBatchWithChild"
          streamClean == drainStream /\ streamState = "bufEmptyEnd"
          streamSrcErr == drainStream /\ streamState = "bufSourceErr"
          streamFold == drainStream /\ streamState = "bufItemWithChild"
          streamTime == drainStream /\ streamState \in {"queued", "reading", "bufItemWithChild"}
      IN /\ deferState' = "published"
-        /\ streamState' = IF streamState = "pruned" \/ pruneStream THEN "pruned" ELSE "published"
+        /\ streamState' = "published"
         /\ otherState' = "published"
         /\ pendingIds' = {}
-        /\ streamPruned' = (streamPruned \/ pruneStream)
         /\ deferTimedOutWithChild' = (deferTimedOutWithChild \/ deferHasChild)
-        /\ streamBatchInvalidated' = (streamBatchInvalidated \/ batchInv)
+        /\ streamBatchFailed' = (streamBatchFailed \/ batchInv)
         /\ wireDeferChildFolded' = (wireDeferChildFolded \/ deferHasChild)
         /\ wireStreamChildFolded' = (wireStreamChildFolded \/ streamFold)
         /\ wireStreamCleanEnd' = (wireStreamCleanEnd \/ streamClean)
@@ -512,10 +486,9 @@ CompleteTimedOut ==
         /\ stageCancelled' = TRUE
         /\ UNCHANGED <<
              initialState, streamOpened, fieldErrorLimit, returnedEarly,
-             wirePatchAfterLimit, wireChildAfterLimit, streamFirst, started,
-             deadline, fatal, deferRejected, streamInFlight,
-             streamSettledCleanEnd, streamSettledSourceErr,
-             streamStartedWhileBlocked, streamResolversAfterPrune
+             wirePatchAfterLimit, wireChildAfterLimit, started, deadline,
+             fatal, deferRejected, streamInFlight, streamSettledCleanEnd,
+             streamSettledSourceErr, streamResolversAfterCancel
            >>
 
 CompleteFieldErrorLimit ==
@@ -533,11 +506,10 @@ CompleteFieldErrorLimit ==
   /\ stageCancelled' = TRUE
   /\ UNCHANGED <<
        initialState, streamOpened, fieldErrorLimit, returnedEarly,
-       wirePatchAfterLimit, wireChildAfterLimit, streamFirst, started, deadline,
-       fatal, deferRejected, deferTimedOutWithChild, streamInFlight,
-       streamPruned, streamSettledCleanEnd, streamSettledSourceErr,
-       streamBatchInvalidated, streamStartedWhileBlocked,
-       streamResolversAfterPrune, wireStreamTimedOut, wireStreamCleanEnd,
+       wirePatchAfterLimit, wireChildAfterLimit, started, deadline, fatal,
+       deferRejected, deferTimedOutWithChild, streamInFlight,
+       streamSettledCleanEnd, streamSettledSourceErr, streamBatchFailed,
+       streamResolversAfterCancel, wireStreamTimedOut, wireStreamCleanEnd,
        wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded
      >>
 
@@ -562,33 +534,30 @@ Next ==
 
 Spec == Init /\ [][Next]_Vars /\ WF_Vars(Next)
 
-\* @ref LLP 0023#incremental-invalidation
-NoBlockedStreamStart == ~streamStartedWhileBlocked
+\* @ref LLP 0023#incremental-containment
+NoCancelledStreamExecution == ~streamResolversAfterCancel
 
-\* @ref LLP 0023#incremental-invalidation
-NoPrunedStreamExecution == ~streamResolversAfterPrune
-
-\* @ref LLP 0023#incremental-invalidation
+\* @ref LLP 0023#incremental-containment
 NoDroppedLookaheadFatal ==
   deferRejected => (aborted /\ fatal \in {"stored", "delivered", "cleared"})
 
-\* @ref LLP 0023#incremental-invalidation
-PreservesSettledStreamOnTimeout ==
+\* @ref LLP 0023#incremental-containment
+PreservesSettledStream ==
   (wireDone /\ streamState = "published") =>
     /\ (streamSettledCleanEnd => (~wireStreamTimedOut /\ wireStreamCleanEnd))
     /\ (streamSettledSourceErr => (~wireStreamTimedOut /\ wireStreamSourceErr))
 
-\* @ref LLP 0023#incremental-invalidation
+\* @ref LLP 0023#incremental-containment
 FoldsSettledChildrenOnTimeout ==
   (wireDone /\ deferTimedOutWithChild) => wireDeferChildFolded
 
-\* @ref LLP 0023#incremental-invalidation
-NoFoldAfterStreamInvalidation ==
-  streamBatchInvalidated => ~wireStreamChildFolded
+\* @ref LLP 0023#incremental-containment
+NoFoldAfterStreamFailure ==
+  streamBatchFailed => ~wireStreamChildFolded
 
-\* @ref LLP 0023#incremental-invalidation
+\* @ref LLP 0023#incremental-containment
 FlushWindowBounded ==
-  flushState = "armed" => (~aborted /\ ~deadline /\ ~AllActiveSettled /\ ~HasInvalidatingFailure)
+  flushState = "armed" => (~aborted /\ ~deadline /\ ~AllActiveSettled /\ ~HasFailure)
 
 \* @ref LLP 0023#incremental-termination
 PreInitialFieldErrorLimit ==

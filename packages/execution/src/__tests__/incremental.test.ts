@@ -278,7 +278,18 @@ it('resolves overlapping groups once and honors include, skip and if', async () 
       }
     `),
   });
-  expect(result).toEqual({ data: { viewer: { bio: 'A', name: 'Ada' }, loose: [1, 2] } });
+  expect(await payloads(result)).toEqual([
+    {
+      data: { viewer: { name: 'Ada' }, loose: [1, 2] },
+      pending: [{ id: '0', path: [] }],
+      hasNext: true,
+    },
+    {
+      incremental: [{ id: '0', subPath: ['viewer'], data: { bio: 'A' } }],
+      completed: [{ id: '0' }],
+      hasNext: false,
+    },
+  ]);
   expect(resolve).toHaveBeenCalledTimes(1);
   expect(
     execute({
@@ -314,21 +325,25 @@ it('reuses static overlaps and keeps variable-dependent partitions per request',
       document,
       root: { viewer: { name, bio: 'Bio' } },
     });
-    expect(JSON.stringify(result)).toBe(JSON.stringify({ data: { viewer: { name, bio: 'Bio' } } }));
+    expect(await payloads(result)).toEqual([
+      { data: { viewer: { name } }, pending: [{ id: '0', path: ['viewer'] }], hasNext: true },
+      {
+        incremental: [{ id: '0', data: { bio: 'Bio' } }],
+        completed: [{ id: '0' }],
+        hasNext: false,
+      },
+    ]);
   }
 
   const dynamic = parse(`query($merge: Boolean!) {
     viewer { name ... @defer { name @include(if: $merge) bio } }
   }`);
   const request = { schema, document: dynamic, root: { viewer: { name: 'Ada', bio: 'Bio' } } };
-  expect(await executeIncrementally({ ...request, variables: { merge: true } })).toEqual({
-    data: { viewer: { name: 'Ada', bio: 'Bio' } },
-  });
-  const staged = await payloads(
-    await executeIncrementally({ ...request, variables: { merge: false } }),
-  );
-  expect(staged[0]).toMatchObject({ data: { viewer: { name: 'Ada' } }, hasNext: true });
-  expect(staged[1]).toMatchObject({ incremental: [{ data: { bio: 'Bio' } }] });
+  for (const merge of [true, false]) {
+    const staged = await payloads(await executeIncrementally({ ...request, variables: { merge } }));
+    expect(staged[0]).toMatchObject({ data: { viewer: { name: 'Ada' } }, hasNext: true });
+    expect(staged[1].incremental).toEqual([{ id: '0', data: { bio: 'Bio' } }]);
+  }
 });
 
 it('puts nullable item errors on patches and non-null failures on completion', async () => {
@@ -487,8 +502,11 @@ it('reports failures before the initial list boundary as ordinary field errors',
   });
 });
 
-it('completes a failed deferred group and prunes announced work at its null boundary', async () => {
-  const next = vi.fn();
+it('completes a failed deferred group and keeps streaming at its null boundary', async () => {
+  let pulls = 0;
+  const next = vi.fn(async () =>
+    pulls++ ? { done: true, value: undefined } : { done: false, value: { name: 'Grace' } },
+  );
   const close = vi.fn(async () => ({ done: true, value: undefined }));
   const result = await executeIncrementally({
     schema,
@@ -522,13 +540,17 @@ it('completes a failed deferred group and prunes announced work at its null boun
             },
           ],
         },
-        { id: '1' },
       ],
-      hasNext: false,
+      hasNext: true,
     },
+    {
+      incremental: [{ id: '1', subPath: [0], items: [{ name: 'Grace' }] }],
+      hasNext: true,
+    },
+    { completed: [{ id: '1' }], hasNext: false },
   ]);
-  expect(next).not.toHaveBeenCalled();
-  expect(close).toHaveBeenCalledTimes(1);
+  expect(next).toHaveBeenCalledTimes(2);
+  expect(close).not.toHaveBeenCalled();
 });
 
 it.each(['next', 'then', 'done', 'value'])(
@@ -1590,7 +1612,7 @@ it('rejects the pending read and aborts active streams when async publication th
 });
 
 it.each([1, 16, 64, 256])(
-  'prunes expired deferred paths in one traversal of %i rows',
+  'reports each expired deferred path in one traversal of %i rows',
   async count => {
     const schema = withIncrementalDirectives(
       buildTestSchema(
@@ -1643,13 +1665,24 @@ it.each([1, 16, 64, 256])(
         })),
         ...Array.from({ length: count * 2 }, (_, i) => ({ id: String(count + i) })),
       ],
+      incremental: Array.from({ length: count * 2 }, (_, i) => ({
+        id: String(count + i),
+        data: { other: null },
+        errors: [
+          {
+            message: 'The GraphQL operation deadline was exceeded.',
+            extensions: { code: 'OPERATION_TIMEOUT' },
+            path: i < count ? ['rows', i, 'other'] : ['rows', i - count, 'child', 'other'],
+          },
+        ],
+      })),
     });
     expect(initial.data).toEqual({ rows });
     expect((await output.next()).done).toBe(true);
   },
 );
 
-it('closes pending streams once when a deferred deadline invalidates the root', async () => {
+it('closes pending streams once when a deferred deadline fails a root field', async () => {
   const schema = withIncrementalDirectives(
     buildTestSchema('type Query { required: Int! items: [Int] }'),
   );
@@ -2215,7 +2248,7 @@ it('propagates fatal rejections raised during between-pulls lookahead on the nex
   }
 });
 
-it('keeps sibling streams blocked when an earlier async @defer fails under flushWindowMs or between pulls', async () => {
+it('keeps sibling streams running when an earlier async @defer fails under flushWindowMs or between pulls', async () => {
   const req = deferredPromise<number>();
   const other = deferredPromise<string>();
   let pulls = 0;
@@ -2244,20 +2277,19 @@ it('keeps sibling streams blocked when an earlier async @defer fails under flush
   req.reject(new Error('boom'));
   const second = await nextRead;
   expect(second.value).toMatchObject({
-    completed: [
-      { id: '1', errors: [{ message: 'boom', path: ['viewer', 'required'] }] },
-      { id: '2' },
-    ],
+    completed: [{ id: '1', errors: [{ message: 'boom', path: ['viewer', 'required'] }] }],
     hasNext: true,
   });
-  expect(pulls).toBe(0);
   other.resolve('healthy');
   expect((await out.next()).value).toEqual({
-    incremental: [{ id: '0', data: { health: 'healthy' } }],
-    completed: [{ id: '0' }],
+    incremental: [
+      { id: '2', subPath: [0], items: [{ name: 'first' }] },
+      { id: '0', data: { health: 'healthy' } },
+    ],
+    completed: [{ id: '2' }, { id: '0' }],
     hasNext: false,
   });
-  expect(pulls).toBe(0);
+  expect(pulls).toBe(1);
 });
 
 it('preserves already-completed zero-item streams and source errors when another stage times out', async () => {
@@ -2474,7 +2506,7 @@ it('handles maxPending: 0 for non-iterables and short async streams without fals
   expect(shortAsync).toEqual({ data: { loose: [] } });
 });
 
-it('flushes immediately when deadline expires during flushWindowMs or unblocks a sync stream', async () => {
+it('flushes immediately when deadline expires during flushWindowMs or all work settles', async () => {
   vi.useFakeTimers();
   try {
     const a = deferredPromise<string>();
@@ -2541,10 +2573,10 @@ it('flushes immediately when deadline expires during flushWindowMs or unblocks a
     await vi.advanceTimersByTimeAsync(0);
     expect((await read).value).toEqual({
       incremental: [
-        { id: '0', data: { bio: 'Bio' } },
         { id: '1', subPath: [0], items: [{ name: 'Grace' }] },
+        { id: '0', data: { bio: 'Bio' } },
       ],
-      completed: [{ id: '0' }, { id: '1' }],
+      completed: [{ id: '1' }, { id: '0' }],
       hasNext: false,
     });
     expect(vi.getTimerCount()).toBe(0);
@@ -2610,7 +2642,7 @@ it('folds unannounced staged children of an already-settled defer when deadline 
   slow.resolve('ok');
 });
 
-it('never emits an empty subsequent payload when pruning spans maxPayloadEntries chunks', async () => {
+it('never emits an empty subsequent payload when a failed defer precedes maxPayloadEntries siblings', async () => {
   const listSchema = withIncrementalDirectives(
     buildTestSchema(`
       type Query { box: Box, tail: Tail }
@@ -2650,7 +2682,8 @@ it('never emits an empty subsequent payload when pruning spans maxPayloadEntries
   const finalPatch = all.flatMap(frame =>
     'incremental' in frame ? (frame.incremental ?? []) : [],
   );
-  expect(finalPatch).toEqual([{ id: '1', data: { done: 'done' } }]);
+  expect(finalPatch).toHaveLength(rows.length + 1);
+  expect(finalPatch.at(-1)).toEqual({ id: '1', data: { done: 'done' } });
 });
 
 it('isolates signals and cancels sibling tickets in [Item!] stream batches without aborting valid prefixes', async () => {
@@ -2943,7 +2976,7 @@ it('fails non-null when an objectLoader resolves to null in a bounded [Item!] st
   expect(out).toHaveLength(2);
 });
 
-it('does not run resolvers or reserve pending slots for an already-pruned async stream', async () => {
+it('reuses the pending slot of a failed defer for a stream that outlives it', async () => {
   const prunedSchema = withIncrementalDirectives(
     buildTestSchema(`
       type Query { me: Me other: Other }
@@ -2956,7 +2989,7 @@ it('does not run resolvers or reserve pending slots for an already-pruned async 
   let resolveItem: ((result: IteratorResult<{ id: number }>) => void) | undefined;
   let resolveOther!: (value: string) => void;
   let streamClosed = false;
-  let nextCalled = false;
+  let pulls = 0;
   const sideEffect = vi.fn(() => 'ran');
   const nested = vi.fn(() => 'nested');
   const out = await payloads(
@@ -2983,7 +3016,7 @@ it('does not run resolvers or reserve pending slots for an already-pruned async 
             [Symbol.asyncIterator]() {
               return {
                 next: () => {
-                  nextCalled = true;
+                  if (pulls++) return Promise.resolve({ done: true, value: undefined });
                   return new Promise<IteratorResult<{ id: number }>>(resolve => {
                     resolveItem = resolve;
                   });
@@ -3014,17 +3047,24 @@ it('does not run resolvers or reserve pending slots for an already-pruned async 
       { maxPending: 3 },
     ),
   );
-  expect(nextCalled).toBe(true);
-  expect(resolveItem).toBeDefined();
-  expect(streamClosed).toBe(true);
-  expect(sideEffect).not.toHaveBeenCalled();
-  expect(nested).not.toHaveBeenCalled();
+  expect(pulls).toBe(2);
+  expect(streamClosed).toBe(false);
+  expect(sideEffect).toHaveBeenCalledTimes(1);
+  expect(nested).toHaveBeenCalledTimes(1);
   const streamPending = out[0].pending!.find(entry => entry.path.join('.') === 'me.items')!;
   const otherPending = out[0].pending!.find(entry => entry.path.join('.') === 'other')!;
   expect(streamPending).toBeDefined();
   expect(otherPending).toBeDefined();
-  expect(out[1].completed).toEqual(expect.arrayContaining([{ id: streamPending.id }]));
-  expect(out[1].hasNext).toBe(true);
+  expect(out[1]).toMatchObject({ completed: [{ errors: [{ message: 'me failed' }] }] });
+  expect(out[2]).toEqual({
+    pending: [{ id: '3', path: ['me', 'items', 0] }],
+    incremental: [{ id: streamPending.id, subPath: [0], items: [{ sideEffect: 'ran' }] }],
+    hasNext: true,
+  });
+  expect(out[3]).toMatchObject({
+    incremental: [{ id: '3', data: { nested: 'nested' } }],
+    completed: [{ id: '3' }],
+  });
   expect(out.at(-1)).toMatchObject({
     incremental: [{ id: otherPending.id, data: { slow: 'ok' } }],
     completed: [{ id: otherPending.id }],
@@ -3096,7 +3136,7 @@ it('aborts suffix items immediately when an earlier item fails non-null asynchro
   }
 });
 
-it('coalesces invalidations across a batch and prunes later settled entries and staged children once', async () => {
+it('delivers settled siblings and staged children of a failed defer in the same batch', async () => {
   const closed = vi.fn(async () => ({ done: true, value: undefined }));
   const unsettledClosed = vi.fn(async () => ({ done: true, value: undefined }));
   const dFail = deferredPromise<number | null>();
@@ -3188,21 +3228,28 @@ it('coalesces invalidations across a batch and prunes later settled entries and 
   const second = await nextRead;
   expect(second.done).toBe(false);
   const payload = second.value as SubsequentIncrementalPayload;
-  expect(payload.hasNext).toBe(false);
-  expect(payload.pending).toBeUndefined();
-  expect(payload.incremental).toEqual([{ id: '0', data: { health: 'ok' } }]);
+  expect(payload.hasNext).toBe(true);
   expect(payload.completed).toMatchObject([
     { id: '1', errors: [{ path: ['viewer', 'required'] }] },
-    { id: '0' },
     { id: '2' },
-    { id: '3' },
-    { id: '4' },
+    { id: '0' },
   ]);
+  expect(payload.incremental).toEqual([
+    { id: '2', data: { name: 'Ada' } },
+    { id: '0', data: { health: 'ok' } },
+    { id: '3', subPath: [0], items: [{ name: 'Grace' }] },
+  ]);
+  expect(payload.pending).toEqual([
+    { id: '5', path: ['viewer'], label: 'nested' },
+    { id: '6', path: ['viewer', 'a', 0], label: 'itemChild' },
+  ]);
+  expect(closed).not.toHaveBeenCalled();
+  await out.return!();
   expect(closed).toHaveBeenCalledTimes(1);
   expect(unsettledClosed).toHaveBeenCalledTimes(1);
 });
 
-it('tracks unsettled defers separately so unrelated defers do not slow streams while sibling defers still block', async () => {
+it('keeps a stream running beside unsettled and failed defers', async () => {
   const rotateSchema = withIncrementalDirectives(
     buildTestSchema(`
       type Inner { req: Int! }
@@ -3216,7 +3263,7 @@ it('tracks unsettled defers separately so unrelated defers do not slow streams w
   const streamPull = vi.fn(() => ({ done: false as const, value: 1 }));
   const streamClose = vi.fn(() => ({ done: true as const, value: undefined }));
 
-  const blockedOut = stream(
+  const output = stream(
     await executeIncrementally({
       schema: rotateSchema,
       document: parse(`{
@@ -3245,7 +3292,7 @@ it('tracks unsettled defers separately so unrelated defers do not slow streams w
     }),
   );
 
-  expect((await blockedOut.next()).value).toMatchObject({
+  expect((await output.next()).value).toMatchObject({
     hasNext: true,
     pending: [
       { id: '0', path: ['other'], label: 'other' },
@@ -3253,29 +3300,36 @@ it('tracks unsettled defers separately so unrelated defers do not slow streams w
       { id: '2', path: ['box', 'inner'], label: 'd' },
     ],
   });
-  const firstBatch = await blockedOut.next();
+  const firstBatch = await output.next();
   expect(firstBatch.value).toMatchObject({
     hasNext: true,
     incremental: [{ id: '1', subPath: [0] }],
   });
   expect(streamPull).toHaveBeenCalledTimes(64);
 
-  const secondPull = blockedOut.next();
-  await Promise.resolve();
-  expect(streamPull).toHaveBeenCalledTimes(64);
   innerDefer.resolve(null);
-  const pruned = await secondPull;
-  expect(pruned.value).toMatchObject({
+  const frames: SubsequentIncrementalPayload[] = [];
+  while (!frames.some(frame => frame.completed)) frames.push((await output.next()).value);
+  expect(frames.flatMap(frame => frame.completed ?? [])).toMatchObject([
+    { id: '2', errors: [{ path: ['box', 'inner', 'req'] }] },
+  ]);
+  const seen = 64 * frames.filter(frame => frame.incremental).length + 64;
+  expect((await output.next()).value).toMatchObject({
     hasNext: true,
-    completed: [{ id: '2', errors: [{ path: ['box', 'inner', 'req'] }] }, { id: '1' }],
+    incremental: [{ id: '1', subPath: [seen], items: expect.arrayContaining([1]) }],
   });
-  expect(streamClose).toHaveBeenCalledTimes(1);
+  expect(streamPull.mock.calls.length).toBeGreaterThanOrEqual(seen + 64);
+  expect(streamClose).not.toHaveBeenCalled();
   slowOther.resolve('ok');
-  expect((await blockedOut.next()).value).toEqual({
-    hasNext: false,
-    incremental: [{ id: '0', data: { health: 'ok' } }],
+  let healthy = (await output.next()).value;
+  while (!healthy.completed) healthy = (await output.next()).value;
+  expect(healthy).toMatchObject({
+    hasNext: true,
+    incremental: expect.arrayContaining([{ id: '0', data: { health: 'ok' } }]),
     completed: [{ id: '0' }],
   });
+  await output.return!();
+  expect(streamClose).toHaveBeenCalledTimes(1);
 
   const scaleSchema = withIncrementalDirectives(
     buildTestSchema(`

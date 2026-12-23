@@ -130,7 +130,7 @@ export class RequestFields implements FieldCache {
       return scope.groups[0].fields;
     }
     const partition = this.partition && this.partitionFor(scope, type);
-    if (partition && !partition.deferred.length) return partition.fields;
+    if (partition && !partition.deferred.length && !partition.overlap) return partition.fields;
     return cachedFields(this, this.plan, this.variables, scope, type, inspection);
   }
 }

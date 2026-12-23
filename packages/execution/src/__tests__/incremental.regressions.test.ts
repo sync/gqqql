@@ -1219,7 +1219,7 @@ it('quiets rejected promises inside dense arrays exceeding 1024 items on bailout
   expect(leaked).toEqual([]);
 });
 
-it('cancels pruned in-flight streamed items and deferred owners without tripping maxFieldErrors or leaking nested cursors', async () => {
+it('keeps in-flight siblings of a failed defer and cancels them on return without leaking nested cursors', async () => {
   const schema = withIncrementalDirectives(
     buildTestSchema(`
       type Query { box: Box sibling: Box }
@@ -1237,7 +1237,7 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
       type Item {
         id: Int
         step: Item
-        afterPrune: Int
+        afterCancel: Int
         nested: [Int]
       }
     `),
@@ -1251,13 +1251,13 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
       const itemGate = deferredPromise<Record<string, unknown>>();
       const failGate = deferredPromise<number | null>();
       const siblingGate = deferredPromise<number>();
-      let afterPruneRan = 0;
+      let afterCancelRan = 0;
 
       const delivery = await executeIncrementally({
         schema,
         document: parse(`{
           box {
-            items @stream(initialCount: 0, label: "S") { id afterPrune }
+            items @stream(initialCount: 0, label: "S") { id afterCancel }
             reqSub { ... @defer(label: "F") { fail } }
           }
           sibling { ... @defer(label: "OK") { ok } }
@@ -1271,9 +1271,9 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
           sibling: { ok: () => siblingGate.promise },
         },
         resolvers: {
-          'Item.afterPrune': () => {
-            afterPruneRan++;
-            throw new Error('must-not-run-after-prune');
+          'Item.afterCancel': () => {
+            afterCancelRan++;
+            throw new Error('must-not-run-after-cancel');
           },
         },
       });
@@ -1282,36 +1282,38 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
         const initial = await delivery.next();
         if (initial.done || !initial.value.pending)
           throw new Error('Expected pending initial frame');
-        const streamPending = initial.value.pending.find(p => p.label === 'S')!;
         const failPending = initial.value.pending.find(p => p.label === 'F')!;
         const okPending = initial.value.pending.find(p => p.label === 'OK')!;
 
-        const prunedPromise = delivery.next();
+        const failedPromise = delivery.next();
         await new Promise(resolve => setImmediate(resolve));
 
         failGate.resolve(null);
-        const pruned = await prunedPromise;
-        expect(pruned.done).toBe(false);
-        expect(pruned.value).toMatchObject({
+        const failed = await failedPromise;
+        expect(failed.done).toBe(false);
+        expect(failed.value).toEqual({
           completed: [
-            { id: failPending.id, errors: [{ path: ['box', 'reqSub', 'fail'] }] },
-            { id: streamPending.id },
+            {
+              id: failPending.id,
+              errors: [expect.objectContaining({ path: ['box', 'reqSub', 'fail'] })],
+            },
           ],
           hasNext: true,
         });
-
-        if (rejectLate) itemGate.reject(new Error('pruned-item-reject'));
-        else itemGate.resolve({ id: 1 });
-        await new Promise(resolve => setImmediate(resolve));
-        expect(afterPruneRan).toBe(0);
 
         siblingGate.resolve(42);
         const healthy = await delivery.next();
         expect(healthy.value).toEqual({
           incremental: [{ id: okPending.id, data: { ok: 42 } }],
           completed: [{ id: okPending.id }],
-          hasNext: false,
+          hasNext: true,
         });
+
+        await delivery.return!();
+        if (rejectLate) itemGate.reject(new Error('cancelled-item-reject'));
+        else itemGate.resolve({ id: 1 });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(afterCancelRan).toBe(0);
         expect((await delivery.next()).done).toBe(true);
       } finally {
         failGate.resolve(1);
@@ -1327,7 +1329,7 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
       const siblingGate = deferredPromise<number>();
       let nestedOpens = 0;
       let nestedCloses = 0;
-      let afterPruneRan = 0;
+      let afterCancelRan = 0;
 
       const nestedSource = {
         [Symbol.asyncIterator]() {
@@ -1351,7 +1353,7 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
                 items @stream(initialCount: 0, label: "S") {
                   id
                   nested @stream(initialCount: 0, label: "N")
-                  step { afterPrune }
+                  step { afterCancel }
                 }
                 reqSub { ... @defer(label: "F") { fail } }
               }
@@ -1361,7 +1363,7 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
               box {
                 ... @defer(label: "O") {
                   nested @stream(initialCount: 0, label: "N")
-                  slow { afterPrune }
+                  slow { afterCancel }
                 }
                 ... @defer(label: "F") { fail }
               }
@@ -1383,9 +1385,9 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
           sibling: { ok: () => siblingGate.promise },
         },
         resolvers: {
-          'Item.afterPrune': () => {
-            afterPruneRan++;
-            throw new Error('must-not-run-after-prune');
+          'Item.afterCancel': () => {
+            afterCancelRan++;
+            throw new Error('must-not-run-after-cancel');
           },
         },
       });
@@ -1394,44 +1396,45 @@ it('cancels pruned in-flight streamed items and deferred owners without tripping
         const initial = await delivery.next();
         if (initial.done || !initial.value.pending)
           throw new Error('Expected pending initial frame');
-        const ownerPending = initial.value.pending.find(
-          p => p.label === (owner === 'streamItem' ? 'S' : 'O'),
-        )!;
         const failPending = initial.value.pending.find(p => p.label === 'F')!;
         const okPending = initial.value.pending.find(p => p.label === 'OK')!;
 
-        const prunedPromise = delivery.next();
+        const failedPromise = delivery.next();
         await new Promise(resolve => setImmediate(resolve));
         expect(nestedOpens).toBe(1);
         expect(nestedCloses).toBe(0);
 
         failGate.resolve(null);
-        const pruned = await prunedPromise;
-        expect(pruned.value).toMatchObject({
+        const failed = await failedPromise;
+        expect(failed.value).toEqual({
           completed: [
             {
               id: failPending.id,
               errors: [
-                { path: owner === 'streamItem' ? ['box', 'reqSub', 'fail'] : ['box', 'fail'] },
+                expect.objectContaining({
+                  path: owner === 'streamItem' ? ['box', 'reqSub', 'fail'] : ['box', 'fail'],
+                }),
               ],
             },
-            { id: ownerPending.id },
           ],
           hasNext: true,
         });
-        expect(nestedCloses).toBe(1);
-
-        gate.resolve({});
-        await new Promise(resolve => setImmediate(resolve));
-        expect(afterPruneRan).toBe(0);
+        expect(nestedCloses).toBe(0);
 
         siblingGate.resolve(99);
         const healthy = await delivery.next();
         expect(healthy.value).toEqual({
           incremental: [{ id: okPending.id, data: { ok: 99 } }],
           completed: [{ id: okPending.id }],
-          hasNext: false,
+          hasNext: true,
         });
+
+        await delivery.return!();
+        expect(nestedCloses).toBe(1);
+
+        gate.resolve({});
+        await new Promise(resolve => setImmediate(resolve));
+        expect(afterCancelRan).toBe(0);
         expect((await delivery.next()).done).toBe(true);
       } finally {
         failGate.resolve(1);
@@ -1719,7 +1722,7 @@ it('aborts cursor and batch row signals before return() while keeping successful
   expect(batchReturnSawAborted).toBe(true);
 });
 
-it('handles in-flight stream boundary failure, buffered nested cursors, and shared batch cursor signals', async () => {
+it('contains an in-flight stream failure and closes buffered nested cursors and shared batch cursors on return', async () => {
   const schema = withIncrementalDirectives(
     buildTestSchema(`
       type Query { box: Box other: Box }
@@ -1746,7 +1749,6 @@ it('handles in-flight stream boundary failure, buffered nested cursors, and shar
   );
 
   const item0 = deferredPromise<{ id: number }>();
-  let boomRan = 0;
   const boundaryDelivery = await executeIncrementally({
     schema,
     document: parse(`{
@@ -1759,27 +1761,24 @@ it('handles in-flight stream boundary failure, buffered nested cursors, and shar
     root: {
       box: {
         items: [item0.promise, null],
-        child: {},
-      },
-    },
-    resolvers: {
-      'Child.boom': () => {
-        boomRan++;
-        throw new Error('should-not-start');
+        child: { boom: 1 },
       },
     },
   });
   if (!('next' in boundaryDelivery)) throw new Error('Expected incremental delivery');
   try {
     await boundaryDelivery.next();
+    expect((await boundaryDelivery.next()).value).toMatchObject({
+      incremental: [{ data: { boom: 1 } }],
+      hasNext: true,
+    });
     const second = boundaryDelivery.next();
     await new Promise(resolve => setImmediate(resolve));
-    expect(boomRan).toBe(0);
     item0.resolve({ id: 1 });
     const frame = await second;
     expect(frame.done).toBe(false);
     expect(frame.value).toMatchObject({
-      completed: [{ errors: [{ path: ['box', 'items', 1] }] }, {}],
+      completed: [{ errors: [{ path: ['box', 'items', 1] }] }],
       hasNext: false,
     });
   } finally {
@@ -1856,6 +1855,10 @@ it('handles in-flight stream boundary failure, buffered nested cursors, and shar
 
     siblingFail.resolve(null);
     await new Promise(resolve => setImmediate(resolve));
+    expect(nestedSignal?.aborted).toBe(false);
+    expect(nestedReturnSawAborted).toBeUndefined();
+
+    await lookaheadDelivery.return!();
     expect(nestedReturnSawAborted).toBe(true);
     expect(nestedSignal?.aborted).toBe(true);
   } finally {
@@ -1904,12 +1907,15 @@ it('handles in-flight stream boundary failure, buffered nested cursors, and shar
   if (!('next' in sharedDelivery)) throw new Error('Expected incremental delivery');
   try {
     await sharedDelivery.next();
-    const pruneFrame = sharedDelivery.next();
+    const failedFrame = sharedDelivery.next();
     await new Promise(resolve => setImmediate(resolve));
-    expect(sharedSignal?.aborted).toBe(false);
 
     batchFail.resolve(null);
-    await pruneFrame;
+    await failedFrame;
+    expect(returnAborted).toEqual([]);
+    expect(sharedSignal?.aborted).toBe(false);
+
+    await sharedDelivery.return!();
     expect(returnAborted).toEqual([true, true]);
     expect(sharedSignal?.aborted).toBe(true);
   } finally {
@@ -1947,7 +1953,6 @@ it('handles mapped stream source failure, self-failing buffered descendants, dis
   );
 
   const mappedItem0 = deferredPromise<{ id: number }>();
-  let boomRan = 0;
   const { MappedList } = await import('../resolver-values');
   const mappedDelivery = await executeIncrementally({
     schema,
@@ -1965,27 +1970,24 @@ it('handles mapped stream source failure, self-failing buffered descendants, dis
             if (i === 0) return mappedItem0.promise;
             throw new Error('mapped-source-boom');
           }),
-        child: {},
-      },
-    },
-    resolvers: {
-      'Child.boom': () => {
-        boomRan++;
-        throw new Error('should-not-start');
+        child: { boom: 1 },
       },
     },
   });
   if (!('next' in mappedDelivery)) throw new Error('Expected incremental delivery');
   try {
     await mappedDelivery.next();
+    expect((await mappedDelivery.next()).value).toMatchObject({
+      incremental: [{ data: { boom: 1 } }],
+      hasNext: true,
+    });
     const framePromise = mappedDelivery.next();
     await new Promise(resolve => setImmediate(resolve));
-    expect(boomRan).toBe(0);
     mappedItem0.resolve({ id: 1 });
     const frame = await framePromise;
     expect(frame.value).toMatchObject({
       incremental: [{ items: [{ id: 1 }] }],
-      completed: [{ errors: [{ message: 'mapped-source-boom' }] }, {}],
+      completed: [{ errors: [{ message: 'mapped-source-boom' }] }],
       hasNext: false,
     });
   } finally {
@@ -2099,8 +2101,9 @@ it('handles mapped stream source failure, self-failing buffered descendants, dis
     const nextFrame = discardedSignalDelivery.next();
     await new Promise(resolve => setImmediate(resolve));
     expect(savedField).toBeDefined();
-    deferFail.resolve(null);
+    const closed = discardedSignalDelivery.return!();
     await nextFrame;
+    await closed;
     expect(savedField!.signal.aborted).toBe(true);
   } finally {
     deferFail.resolve(null);
@@ -2186,7 +2189,7 @@ it('handles mapped stream source failure, self-failing buffered descendants, dis
   }
 });
 
-it('stops sibling stream pulls on same-turn source failure, cancels mapped nested cursors, and aborts shared signal when sibling batch row is null', async () => {
+it('keeps pulling a sibling stream after a same-turn source failure, cancels mapped nested cursors, and aborts shared signal when sibling batch row is null', async () => {
   const schema = withIncrementalDirectives(
     buildTestSchema(`
       type Query { box: Box rows: [Row] }
@@ -2231,7 +2234,7 @@ it('stops sibling stream pulls on same-turn source failure, cancels mapped neste
                 next() {
                   bPullCount++;
                   if (bPullCount === 1) return bPull1.promise;
-                  throw new Error('b-second-pull-boom');
+                  return Promise.resolve({ done: true as const, value: undefined });
                 },
               };
             },
@@ -2249,13 +2252,17 @@ it('stops sibling stream pulls on same-turn source failure, cancels mapped neste
     bPull1.resolve({ done: false, value: 1 });
     aPull.reject(new Error('a-source-boom'));
     const frame = await framePromise;
-    expect(bPullCount).toBe(1);
+    expect(bPullCount).toBe(2);
     expect(frame.value).toMatchObject({
+      incremental: [{ id: '1', items: [1] }],
       completed: expect.arrayContaining([
-        expect.objectContaining({
-          errors: [expect.objectContaining({ message: 'a-source-boom' })],
-        }),
+        { id: '0', errors: [expect.objectContaining({ message: 'a-source-boom' })] },
       ]),
+      hasNext: true,
+    });
+    expect((await sameTurnDelivery.next()).value).toEqual({
+      completed: [{ id: '1' }],
+      hasNext: false,
     });
   } finally {
     bPull1.resolve({ done: true, value: undefined });
@@ -2602,7 +2609,7 @@ it('propagates nested list timeouts, skips doomed overflow work, aborts failed m
   }
 });
 
-it('skips inlined overflow defers on row failure, aborts outer and unpulled sibling streams, and aborts nested batch matrix signals', async () => {
+it('skips inlined overflow defers on row failure, aborts a failed stream without its sibling, and aborts nested batch matrix signals', async () => {
   const schema = withIncrementalDirectives(
     buildTestSchema(`
       type Query {
@@ -2712,9 +2719,13 @@ it('skips inlined overflow defers on row failure, aborts outer and unpulled sibl
     await unpulledDelivery.next();
     const frame = await unpulledDelivery.next();
     expect(prefixUnblocked).toBe(true);
+    expect(frame.value).toMatchObject({ completed: [{ id: '0' }], hasNext: true });
+    expect(siblingClosed).toBe(false);
+    expect(siblingSignal?.aborted).toBe(false);
+
+    await unpulledDelivery.return!();
     expect(siblingClosed).toBe(true);
     expect(siblingSignal?.aborted).toBe(true);
-    expect(frame.value).toMatchObject({ hasNext: false });
   } finally {
     await unpulledDelivery.return?.();
   }
@@ -3876,7 +3887,7 @@ it('aborts all doomed sibling nested cursors before return() and aborts lazy bat
   }
 });
 
-it('frees concurrent stage capacity when pruned streams stay pending after return()', async () => {
+it('starts queued work when a failed stream frees its slot beside streams that stay pending', async () => {
   const siblingFields = Array.from({ length: 63 }, (_, i) => `s${i}: [Int]`).join(' ');
   const schema = withIncrementalDirectives(
     buildTestSchema(`
@@ -3952,20 +3963,25 @@ it('frees concurrent stage capacity when pruned streams stay pending after retur
     expect(indepPulled).toBe(0);
 
     row1Gate.resolve(null);
-    await new Promise(resolve => setImmediate(resolve));
-    expect(closedSiblings).toBe(63);
-    expect(indepPulled).toBe(1);
+    row0Gate.resolve(1);
+    expect((await nextPromise).value).toMatchObject({
+      incremental: [{ items: [{ id: 1 }] }],
+      completed: [{ errors: [{ path: ['group', 'failing', 1, 'id'] }] }],
+      hasNext: true,
+    });
+    expect(closedSiblings).toBe(0);
 
     indepGate.resolve({ done: false, value: 42 });
-    const indepFrame = await nextPromise;
+    const indepFrame = await delivery.next();
+    expect(indepPulled).toBeGreaterThan(0);
     expect(indepFrame.done).toBe(false);
     expect(indepFrame.value).toMatchObject({
       incremental: [{ items: [42] }],
+      hasNext: true,
     });
 
-    row0Gate.resolve(1);
-    indepGate.resolve({ done: true, value: undefined });
-    await collectPayloads(delivery);
+    await delivery.return!();
+    expect(closedSiblings).toBe(63);
   } finally {
     row0Gate.resolve(1);
     row1Gate.resolve(null);

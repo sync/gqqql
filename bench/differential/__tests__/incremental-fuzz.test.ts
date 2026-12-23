@@ -1232,7 +1232,7 @@ describe('seeded differential fuzz: @stream boundaries, iterables & error bubbli
       'item-null',
       'source-throw',
       'initial-parent-fail',
-      'deferred-parent-prunes',
+      'deferred-parent-fail',
       'item-defer-fail',
       'stream-inside-defer-fail',
     ] as const);
@@ -1250,7 +1250,7 @@ describe('seeded differential fuzz: @stream boundaries, iterables & error bubbli
         ? ` ... @defer(label: "id_${seed}") { lateReq }`
         : '';
     const selection = isScalarList ? '' : ` { token opt${itemDefer} }`;
-    const withParentDefer = faultKind === 'deferred-parent-prunes';
+    const withParentDefer = faultKind === 'deferred-parent-fail';
     const withInitialFail = faultKind === 'initial-parent-fail';
     const wrapInDefer = faultKind === 'stream-inside-defer-fail';
 
@@ -1440,27 +1440,7 @@ describe('seeded differential fuzz: @stream boundaries, iterables & error bubbli
     const ctx =
       `seed=${seed} field=${listField} src=${sourceKind} len=${length} init=${String(initialCount)} fault=${faultKind} failIdx=${failIndex} srcFail=${sourceFailAt}\n${source}`;
 
-    // @ref LLP 0010#execution-and-validation-decisions
-    const itemDeferPrunesStream = faultKind === 'item-defer-fail' && itemsNonNull && !isScalarList;
-    const concurrentItemDeferRace =
-      itemDeferPrunesStream &&
-      nativeObs.incremental &&
-      shimObs.incremental &&
-      length > 0 &&
-      (asyncFault !== 0 ||
-        sourceKind === 'async-iterable' ||
-        sourceKind === 'async-no-return' ||
-        sourceKind === 'dual-iterable');
-
-    if (concurrentItemDeferRace) {
-      const nRows = (nativeObs.data as { view?: { rows?: unknown[] } })?.view?.rows ?? [];
-      const sRows = (shimObs.data as { view?: { rows?: unknown[] } })?.view?.rows ?? [];
-      const shared = Math.min(nRows.length, sRows.length);
-      assert.ok(shared > failIndex, `expected failing item ${failIndex} to be published: ${ctx}`);
-      assert.deepEqual(sRows.slice(0, shared), nRows.slice(0, shared), `shim vs native prefix: ${ctx}`);
-    } else {
-      assert.deepEqual(shimObs.data, nativeObs.data, `shim vs native data: ${ctx}`);
-    }
+    assert.deepEqual(shimObs.data, nativeObs.data, `shim vs native data: ${ctx}`);
     assert.deepEqual(
       sortErrors(shimObs.allErrors, customMessages),
       sortErrors(nativeObs.allErrors, customMessages),
@@ -1489,7 +1469,7 @@ describe('seeded differential fuzz: @stream boundaries, iterables & error bubbli
 
     const concurrentInitialSiblingFail =
       withInitialFail && initialCount !== undefined && initialCount < 0 && !listNullable;
-    if (faultKind !== 'deferred-parent-prunes' && !itemDeferPrunesStream && sourceKind !== 'dual-iterable') {
+    if (sourceKind !== 'dual-iterable') {
       assert.deepEqual(
         nativeObs.data,
         stockObs.data,
@@ -2589,20 +2569,16 @@ describe('seeded differential fuzz: adversarial incremental edge cases', () => {
       );
     }
 
-    // @ref LLP 0010#execution-and-validation-decisions
-    const siblingPruned = edge === 'sibling-streams-one-fails' && failA && c1 <= 1;
-    if (!siblingPruned) {
-      assert.deepEqual(
-        nativeObs.data,
-        stockObs.data,
-        `native vs stock data: ${ctx}\nnative=${JSON.stringify(nativeObs)}\nstock=${JSON.stringify(stockObs)}`,
-      );
-      assert.deepEqual(
-        sortErrors(nativeObs.allErrors, customMessages),
-        sortErrors(stockObs.allErrors, customMessages),
-        `native vs stock errors: ${ctx}\nnative=${JSON.stringify(nativeObs.allErrors)}\nstock=${JSON.stringify(stockObs.allErrors)}`,
-      );
-    }
+    assert.deepEqual(
+      nativeObs.data,
+      stockObs.data,
+      `native vs stock data: ${ctx}\nnative=${JSON.stringify(nativeObs)}\nstock=${JSON.stringify(stockObs)}`,
+    );
+    assert.deepEqual(
+      sortErrors(nativeObs.allErrors, customMessages),
+      sortErrors(stockObs.allErrors, customMessages),
+      `native vs stock errors: ${ctx}\nnative=${JSON.stringify(nativeObs.allErrors)}\nstock=${JSON.stringify(stockObs.allErrors)}`,
+    );
   });
 
   test('authored edge schemas: nullable null-default if, negative default initialCount, non-Boolean if', async () => {

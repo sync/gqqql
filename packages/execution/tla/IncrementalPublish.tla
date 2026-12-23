@@ -2,8 +2,8 @@
 EXTENDS Integers, FiniteSets, TLC
 
 \* LLP 0010, LLP 0012 and LLP 0023. Contract for nested @defer/@stream
-\* coalescing, maxPendingIncremental dynamic inlining, parent null-bubbling
-\* pruning of staged/pending/buffered children, and delivery deadline expiry
+\* coalescing, maxPendingIncremental dynamic inlining, containment of a failed
+\* unit within its own pending ID, and delivery deadline expiry
 \* in packages/execution/src/incremental.ts and packages/execution/src/engine.ts.
 VARIABLES
   phase,
@@ -19,10 +19,8 @@ VARIABLES
   streamState,
   cursorOpen,
   deadline,
-  boxInvalidated,
-  wireParentPatch,
-  wireStreamPatchAfterPrune,
-  wireChildAfterInvalidation,
+  succeeded,
+  delivered,
   hadStagedOnTimeout,
   wireChildrenFolded,
   wireAnnouncedOnTimeout,
@@ -42,10 +40,8 @@ Vars == <<
   streamState,
   cursorOpen,
   deadline,
-  boxInvalidated,
-  wireParentPatch,
-  wireStreamPatchAfterPrune,
-  wireChildAfterInvalidation,
+  succeeded,
+  delivered,
   hadStagedOnTimeout,
   wireChildrenFolded,
   wireAnnouncedOnTimeout,
@@ -77,10 +73,8 @@ Init ==
   /\ streamState = "none"
   /\ cursorOpen = FALSE
   /\ deadline = FALSE
-  /\ boxInvalidated = FALSE
-  /\ wireParentPatch = FALSE
-  /\ wireStreamPatchAfterPrune = FALSE
-  /\ wireChildAfterInvalidation = FALSE
+  /\ succeeded = {}
+  /\ delivered = {}
   /\ hadStagedOnTimeout = FALSE
   /\ wireChildrenFolded = FALSE
   /\ wireAnnouncedOnTimeout = FALSE
@@ -100,9 +94,8 @@ FinishInitial(inlineSiblingFail) ==
          /\ reserved' = 0
          /\ pending' = {}
          /\ announced' = {}
-         /\ parentState' = "pruned"
+         /\ parentState' = "discarded"
          /\ siblingState' = "inlined"
-         /\ boxInvalidated' = TRUE
        ELSE
          /\ phase' = "running"
          /\ streamOpened' = TRUE
@@ -111,7 +104,6 @@ FinishInitial(inlineSiblingFail) ==
          /\ announced' = {"parent"}
          /\ parentState' = "pending"
          /\ siblingState' = "inlined"
-         /\ boxInvalidated' = FALSE
      ELSE
        /\ phase' = "running"
        /\ streamOpened' = TRUE
@@ -120,11 +112,10 @@ FinishInitial(inlineSiblingFail) ==
        /\ announced' = {"parent", "sibling"}
        /\ parentState' = "pending"
        /\ siblingState' = "pending"
-       /\ boxInvalidated' = FALSE
   /\ UNCHANGED <<
        cap, streamBounded, childState, streamState, cursorOpen, deadline,
-       wireParentPatch, wireStreamPatchAfterPrune, wireChildAfterInvalidation,
-       hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
+       succeeded, delivered, hadStagedOnTimeout, wireChildrenFolded,
+       wireAnnouncedOnTimeout, wireTimedOut
      >>
 
 \* Parent @defer executes while still holding its own pending reservation.
@@ -141,8 +132,7 @@ SettleParent(outcome) ==
        /\ UNCHANGED <<
             phase, cap, streamBounded, streamOpened, reserved, pending, announced,
             siblingState, childState, streamState, cursorOpen, deadline,
-            boxInvalidated, wireParentPatch, wireStreamPatchAfterPrune,
-            wireChildAfterInvalidation, hadStagedOnTimeout, wireChildrenFolded,
+            succeeded, delivered, hadStagedOnTimeout, wireChildrenFolded,
             wireAnnouncedOnTimeout, wireTimedOut
           >>
      ELSE
@@ -161,11 +151,11 @@ SettleParent(outcome) ==
           /\ reserved' = resAfterChild
           /\ cursorOpen' = streamReserved
           /\ deadline' = IF outcome = "timeout" THEN TRUE ELSE deadline
+          /\ succeeded' = succeeded \cup {"parent"}
           /\ announced' = announced
           /\ UNCHANGED <<
                phase, cap, streamBounded, streamOpened, pending, siblingState,
-               boxInvalidated, wireParentPatch, wireStreamPatchAfterPrune,
-               wireChildAfterInvalidation, hadStagedOnTimeout, wireChildrenFolded,
+               delivered, hadStagedOnTimeout, wireChildrenFolded,
                wireAnnouncedOnTimeout, wireTimedOut
              >>
 
@@ -175,50 +165,50 @@ SettleSibling(outcome) ==
   /\ siblingState = "pending"
   /\ outcome \in {"ok", "fail"}
   /\ siblingState' = IF outcome = "ok" THEN "settledOk" ELSE "settledFail"
+  /\ succeeded' = IF outcome = "ok" THEN succeeded \cup {"sibling"} ELSE succeeded
   /\ UNCHANGED <<
        phase, cap, streamBounded, streamOpened, reserved, pending, announced,
-       parentState, childState, streamState, cursorOpen, deadline,
-       boxInvalidated, wireParentPatch, wireStreamPatchAfterPrune,
-       wireChildAfterInvalidation, hadStagedOnTimeout, wireChildrenFolded,
-       wireAnnouncedOnTimeout, wireTimedOut
+       parentState, childState, streamState, cursorOpen, deadline, delivered,
+       hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
      >>
 
-\* Sibling publishes on its own (before parent settles, or after parent already published).
-\* Success releases sibling's reservation (freeing capacity for parent's stream when cap = 2).
-\* Non-null failure invalidates box and prunes all pending/buffered work under box.
+\* A unit that fails completes its own ID with errors and releases its own
+\* reservation. Units beside it keep running, buffered items included.
+PublishRoots(units) ==
+  LET parentOk == "parent" \in units /\ parentState = "settledOk"
+      siblingOk == "sibling" \in units /\ siblingState = "settledOk"
+      newAnnounced ==
+        IF parentOk THEN
+          (IF childState = "staged" THEN {"child"} ELSE {}) \cup
+          (IF streamState = "staged" THEN {"stream"} ELSE {})
+        ELSE {}
+      nextPending == (pending \ units) \cup newAnnounced
+  IN /\ parentState' =
+          IF "parent" \in units THEN IF parentOk THEN "published" ELSE "failed" ELSE parentState
+     /\ siblingState' =
+          IF "sibling" \in units THEN IF siblingOk THEN "published" ELSE "failed" ELSE siblingState
+     /\ childState' = IF "child" \in newAnnounced THEN "pending" ELSE childState
+     /\ streamState' = IF "stream" \in newAnnounced THEN "pending" ELSE streamState
+     /\ pending' = nextPending
+     /\ announced' = announced \cup newAnnounced
+     /\ reserved' = reserved - Cardinality(units)
+     /\ delivered' =
+          delivered \cup (IF parentOk THEN {"parent"} ELSE {}) \cup
+          (IF siblingOk THEN {"sibling"} ELSE {})
+     /\ phase' = IF nextPending = {} THEN "done" ELSE "running"
+     /\ UNCHANGED <<
+          cap, streamBounded, streamOpened, cursorOpen, deadline, succeeded,
+          hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
+        >>
+
+\* Sibling publishes on its own. Success releases its reservation, which frees
+\* capacity for parent's stream when cap = 2.
 PublishSingleSibling ==
   /\ phase = "running"
   /\ ~deadline
   /\ SiblingReady
   /\ ~ParentReady
-  /\ IF siblingState = "settledOk" THEN
-       LET nextPending == pending \ {"sibling"}
-       IN /\ siblingState' = "published"
-          /\ pending' = nextPending
-          /\ reserved' = reserved - 1
-          /\ phase' = IF nextPending = {} THEN "done" ELSE "running"
-          /\ UNCHANGED <<
-               cap, streamBounded, streamOpened, announced, parentState,
-               childState, streamState, cursorOpen, deadline, boxInvalidated,
-               wireParentPatch, wireStreamPatchAfterPrune, wireChildAfterInvalidation,
-               hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-             >>
-     ELSE
-       /\ siblingState' = "published"
-       /\ parentState' = IF parentState = "pending" THEN "pruned" ELSE parentState
-       /\ childState' =
-            IF childState \in {"pending", "settledOk", "settledFail"} THEN "pruned" ELSE childState
-       /\ streamState' = IF streamState \in {"pending", "buffered"} THEN "pruned" ELSE streamState
-       /\ pending' = {}
-       /\ reserved' = 0
-       /\ cursorOpen' = FALSE
-       /\ boxInvalidated' = TRUE
-       /\ phase' = "done"
-       /\ UNCHANGED <<
-            cap, streamBounded, streamOpened, announced, deadline,
-            wireParentPatch, wireStreamPatchAfterPrune, wireChildAfterInvalidation,
-            hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-          >>
+  /\ PublishRoots({"sibling"})
 
 \* Parent publishes on its own (when sibling is inlined, already published, or still pending).
 PublishSingleParent ==
@@ -226,97 +216,15 @@ PublishSingleParent ==
   /\ ~deadline
   /\ parentState \in {"settledOk", "settledFail"}
   /\ ~SiblingReady
-  /\ IF parentState = "settledFail" THEN
-       /\ parentState' = "published"
-       /\ siblingState' = IF siblingState = "pending" THEN "pruned" ELSE siblingState
-       /\ pending' = {}
-       /\ reserved' = 0
-       /\ boxInvalidated' = TRUE
-       /\ phase' = "done"
-       /\ UNCHANGED <<
-            cap, streamBounded, streamOpened, announced, childState,
-            streamState, cursorOpen, deadline, wireParentPatch,
-            wireStreamPatchAfterPrune, wireChildAfterInvalidation,
-            hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-          >>
-     ELSE
-       LET newAnnounced ==
-             (IF childState = "staged" THEN {"child"} ELSE {}) \cup
-             (IF streamState = "staged" THEN {"stream"} ELSE {})
-           nextPending == (pending \ {"parent"}) \cup newAnnounced
-       IN /\ parentState' = "published"
-          /\ childState' = IF childState = "staged" THEN "pending" ELSE childState
-          /\ streamState' = IF streamState = "staged" THEN "pending" ELSE streamState
-          /\ pending' = nextPending
-          /\ announced' = announced \cup newAnnounced
-          /\ reserved' = reserved - 1
-          /\ wireParentPatch' = TRUE
-          /\ phase' = IF nextPending = {} THEN "done" ELSE "running"
-          /\ UNCHANGED <<
-               cap, streamBounded, streamOpened, siblingState, cursorOpen,
-               deadline, boxInvalidated, wireStreamPatchAfterPrune,
-               wireChildAfterInvalidation, hadStagedOnTimeout,
-               wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-             >>
+  /\ PublishRoots({"parent"})
 
 \* Parent and sibling settle together and publish in one coalesced batch.
-\* order models their relative position in IncrementalDelivery.settled.
-PublishCoalesced(order) ==
+PublishCoalesced ==
   /\ phase = "running"
   /\ ~deadline
   /\ parentState \in {"settledOk", "settledFail"}
   /\ SiblingReady
-  /\ order \in {"parentFirst", "siblingFirst"}
-  /\ IF parentState = "settledOk" /\ siblingState = "settledOk" THEN
-       LET newAnnounced ==
-             (IF childState = "staged" THEN {"child"} ELSE {}) \cup
-             (IF streamState = "staged" THEN {"stream"} ELSE {})
-       IN /\ parentState' = "published"
-          /\ siblingState' = "published"
-          /\ childState' = IF childState = "staged" THEN "pending" ELSE childState
-          /\ streamState' = IF streamState = "staged" THEN "pending" ELSE streamState
-          /\ pending' = newAnnounced
-          /\ announced' = announced \cup newAnnounced
-          /\ reserved' = reserved - 2
-          /\ wireParentPatch' = TRUE
-          /\ phase' = IF newAnnounced = {} THEN "done" ELSE "running"
-          /\ UNCHANGED <<
-               cap, streamBounded, streamOpened, cursorOpen, deadline,
-               boxInvalidated, wireStreamPatchAfterPrune, wireChildAfterInvalidation,
-               hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-             >>
-     ELSE IF parentState = "settledOk" /\ siblingState = "settledFail" THEN
-       /\ parentState' = IF order = "parentFirst" THEN "published" ELSE "pruned"
-       /\ siblingState' = "published"
-       /\ childState' = IF childState = "staged" THEN "pruned" ELSE childState
-       /\ streamState' = IF streamState = "staged" THEN "pruned" ELSE streamState
-       /\ pending' = {}
-       /\ reserved' = 0
-       /\ cursorOpen' = FALSE
-       /\ boxInvalidated' = TRUE
-       /\ wireParentPatch' = (wireParentPatch \/ order = "parentFirst")
-       /\ wireChildAfterInvalidation' = wireChildAfterInvalidation
-       /\ phase' = "done"
-       /\ UNCHANGED <<
-            cap, streamBounded, streamOpened, announced, deadline,
-            wireStreamPatchAfterPrune, hadStagedOnTimeout,
-            wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-          >>
-     ELSE
-       /\ parentState' =
-            IF order = "siblingFirst" /\ siblingState = "settledFail" THEN "pruned" ELSE "published"
-       /\ siblingState' = IF order = "parentFirst" THEN "pruned" ELSE "published"
-       /\ pending' = {}
-       /\ reserved' = 0
-       /\ cursorOpen' = FALSE
-       /\ boxInvalidated' = TRUE
-       /\ phase' = "done"
-       /\ UNCHANGED <<
-            cap, streamBounded, streamOpened, announced, childState,
-            streamState, deadline, wireParentPatch, wireStreamPatchAfterPrune,
-            wireChildAfterInvalidation, hadStagedOnTimeout,
-            wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-          >>
+  /\ PublishRoots({"parent", "sibling"})
 
 SettleChild(outcome) ==
   /\ phase = "running"
@@ -324,72 +232,51 @@ SettleChild(outcome) ==
   /\ childState = "pending"
   /\ outcome \in {"ok", "fail"}
   /\ childState' = IF outcome = "ok" THEN "settledOk" ELSE "settledFail"
+  /\ succeeded' = IF outcome = "ok" THEN succeeded \cup {"child"} ELSE succeeded
   /\ UNCHANGED <<
        phase, cap, streamBounded, streamOpened, reserved, pending, announced,
-       parentState, siblingState, streamState, cursorOpen, deadline,
-       boxInvalidated, wireParentPatch, wireStreamPatchAfterPrune,
-       wireChildAfterInvalidation, hadStagedOnTimeout, wireChildrenFolded,
-       wireAnnouncedOnTimeout, wireTimedOut
+       parentState, siblingState, streamState, cursorOpen, deadline, delivered,
+       hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
      >>
 
-\* Nested stream is held back by blockedByDefer while earlier sibling defer is unsettled.
-\* Once sibling is settled/published, nested stream can buffer items ahead of later child defer.
+\* The nested stream reads beside unsettled and failed defers.
 BufferStream ==
   /\ phase = "running"
   /\ ~deadline
   /\ streamState = "pending"
-  /\ siblingState \notin {"pending", "settledFail"}
   /\ streamState' = "buffered"
+  /\ succeeded' = succeeded \cup {"stream"}
   /\ UNCHANGED <<
        phase, cap, streamBounded, streamOpened, reserved, pending, announced,
-       parentState, siblingState, childState, cursorOpen, deadline,
-       boxInvalidated, wireParentPatch, wireStreamPatchAfterPrune,
-       wireChildAfterInvalidation, hadStagedOnTimeout, wireChildrenFolded,
-       wireAnnouncedOnTimeout, wireTimedOut
+       parentState, siblingState, childState, cursorOpen, deadline, delivered,
+       hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
      >>
 
-\* Publishes ready announced children. When child fails non-null, its boundary (box.sub)
-\* invalidates and prunes the sibling nestedStream (discarding buffered items and closing cursor).
+\* Publishes ready announced children. A failed child leaves the stream beside it running.
 PublishChildren ==
   /\ phase = "running"
   /\ ~deadline
   /\ (ChildReady \/ StreamReady)
-  /\ IF childState = "settledFail" THEN
-       LET pruneStream == streamState \in {"pending", "buffered"}
-           removed == {"child"} \cup (IF pruneStream THEN {"stream"} ELSE {})
-           nextPending == pending \ removed
-       IN /\ childState' = "published"
-          /\ streamState' = IF pruneStream THEN "pruned" ELSE streamState
-          /\ cursorOpen' = IF pruneStream THEN FALSE ELSE cursorOpen
-          /\ pending' = nextPending
-          /\ reserved' = reserved - Cardinality(removed)
-          /\ wireStreamPatchAfterPrune' = wireStreamPatchAfterPrune
-          /\ phase' = IF nextPending = {} THEN "done" ELSE "running"
-          /\ UNCHANGED <<
-               cap, streamBounded, streamOpened, announced, parentState,
-               siblingState, deadline, boxInvalidated, wireParentPatch,
-               wireChildAfterInvalidation, hadStagedOnTimeout,
-               wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-             >>
-     ELSE
-       LET pubChild == childState = "settledOk"
-           pubStream == StreamReady
-           removed ==
-             (IF pubChild THEN {"child"} ELSE {}) \cup
-             (IF pubStream THEN {"stream"} ELSE {})
-           nextPending == pending \ removed
-       IN /\ childState' = IF pubChild THEN "published" ELSE childState
-          /\ streamState' = IF pubStream THEN "published" ELSE streamState
-          /\ cursorOpen' = IF pubStream THEN FALSE ELSE cursorOpen
-          /\ pending' = nextPending
-          /\ reserved' = reserved - Cardinality(removed)
-          /\ phase' = IF nextPending = {} THEN "done" ELSE "running"
-          /\ UNCHANGED <<
-               cap, streamBounded, streamOpened, announced, parentState,
-               siblingState, deadline, boxInvalidated, wireParentPatch,
-               wireStreamPatchAfterPrune, wireChildAfterInvalidation,
-               hadStagedOnTimeout, wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
-             >>
+  /\ LET childOk == childState = "settledOk"
+         removed ==
+           (IF ChildReady THEN {"child"} ELSE {}) \cup
+           (IF StreamReady THEN {"stream"} ELSE {})
+         nextPending == pending \ removed
+     IN /\ childState' =
+             IF ChildReady THEN IF childOk THEN "published" ELSE "failed" ELSE childState
+        /\ streamState' = IF StreamReady THEN "published" ELSE streamState
+        /\ cursorOpen' = IF StreamReady THEN FALSE ELSE cursorOpen
+        /\ pending' = nextPending
+        /\ reserved' = reserved - Cardinality(removed)
+        /\ delivered' =
+             delivered \cup (IF childOk THEN {"child"} ELSE {}) \cup
+             (IF StreamReady THEN {"stream"} ELSE {})
+        /\ phase' = IF nextPending = {} THEN "done" ELSE "running"
+        /\ UNCHANGED <<
+             cap, streamBounded, streamOpened, announced, parentState,
+             siblingState, deadline, succeeded, hadStagedOnTimeout,
+             wireChildrenFolded, wireAnnouncedOnTimeout, wireTimedOut
+           >>
 
 DeadlineExpire ==
   /\ phase = "running"
@@ -398,63 +285,36 @@ DeadlineExpire ==
   /\ UNCHANGED <<
        phase, cap, streamBounded, streamOpened, reserved, pending, announced,
        parentState, siblingState, childState, streamState, cursorOpen,
-       boxInvalidated, wireParentPatch, wireStreamPatchAfterPrune,
-       wireChildAfterInvalidation, hadStagedOnTimeout, wireChildrenFolded,
+       succeeded, delivered, hadStagedOnTimeout, wireChildrenFolded,
        wireAnnouncedOnTimeout, wireTimedOut
      >>
 
-\* Deadline completion drains work in registration order (parent before sibling).
-\* Staged children of a settled live parent are folded into its patch, never announced.
+\* Deadline completion keeps settled results and completes every other ID with its own
+\* timeout. Staged children of a settled parent are folded into its patch, never announced.
+Expired(state) ==
+  CASE state = "settledFail" -> "failed"
+    [] state \in {"pending", "settledOk", "settledTimeout", "buffered"} -> "published"
+    [] state = "staged" -> "folded"
+    [] OTHER -> state
+
 CompleteTimedOut ==
   /\ phase = "running"
   /\ deadline
-  /\ IF parentState \in {"settledOk", "settledTimeout"} THEN
-       /\ parentState' = "published"
-       /\ siblingState' =
-            IF siblingState \in {"pending", "settledOk", "settledFail"} THEN "published" ELSE siblingState
-       /\ childState' = IF childState = "staged" THEN "folded" ELSE childState
-       /\ streamState' = IF streamState = "staged" THEN "folded" ELSE streamState
-       /\ boxInvalidated' = (boxInvalidated \/ siblingState = "settledFail")
-       /\ wireParentPatch' = TRUE
-       /\ hadStagedOnTimeout' = (hadStagedOnTimeout \/ HasStaged)
-       /\ wireChildrenFolded' = (wireChildrenFolded \/ HasStaged)
-       /\ wireAnnouncedOnTimeout' = wireAnnouncedOnTimeout
-     ELSE IF parentState = "settledFail" THEN
-       /\ parentState' = "published"
-       /\ siblingState' =
-            IF siblingState \in {"pending", "settledOk", "settledFail"} THEN "pruned" ELSE siblingState
-       /\ childState' = childState
-       /\ streamState' = streamState
-       /\ boxInvalidated' = TRUE
-       /\ wireParentPatch' = wireParentPatch
-       /\ hadStagedOnTimeout' = hadStagedOnTimeout
-       /\ wireChildrenFolded' = wireChildrenFolded
-       /\ wireAnnouncedOnTimeout' = wireAnnouncedOnTimeout
-     ELSE
-       /\ parentState' = IF parentState = "pending" THEN "published" ELSE parentState
-       /\ siblingState' =
-            IF siblingState \in {"pending", "settledOk", "settledFail"} THEN "published" ELSE siblingState
-       /\ childState' =
-            IF childState \in {"pending", "settledOk", "settledFail"} THEN
-              IF siblingState = "settledFail" THEN "pruned" ELSE "published"
-            ELSE childState
-       /\ streamState' =
-            IF streamState \in {"pending", "buffered"} THEN
-              IF siblingState = "settledFail" THEN "pruned" ELSE "published"
-            ELSE streamState
-       /\ boxInvalidated' = (boxInvalidated \/ siblingState = "settledFail")
-       /\ wireParentPatch' = wireParentPatch
-       /\ hadStagedOnTimeout' = hadStagedOnTimeout
-       /\ wireChildrenFolded' = wireChildrenFolded
-       /\ wireAnnouncedOnTimeout' = wireAnnouncedOnTimeout
+  /\ parentState' = Expired(parentState)
+  /\ siblingState' = Expired(siblingState)
+  /\ childState' = Expired(childState)
+  /\ streamState' = Expired(streamState)
+  /\ delivered' = delivered \cup (succeeded \cap pending)
+  /\ hadStagedOnTimeout' = HasStaged
+  /\ wireChildrenFolded' = HasStaged
+  /\ wireAnnouncedOnTimeout' = wireAnnouncedOnTimeout
   /\ pending' = {}
   /\ reserved' = 0
   /\ cursorOpen' = FALSE
   /\ wireTimedOut' = TRUE
   /\ phase' = "done"
   /\ UNCHANGED <<
-       cap, streamBounded, streamOpened, announced, deadline,
-       wireStreamPatchAfterPrune, wireChildAfterInvalidation
+       cap, streamBounded, streamOpened, announced, deadline, succeeded
      >>
 
 Next ==
@@ -463,7 +323,7 @@ Next ==
   \/ (\E o \in {"ok", "fail"} : SettleSibling(o))
   \/ PublishSingleSibling
   \/ PublishSingleParent
-  \/ (\E ord \in {"parentFirst", "siblingFirst"} : PublishCoalesced(ord))
+  \/ PublishCoalesced
   \/ (\E o \in {"ok", "fail"} : SettleChild(o))
   \/ BufferStream
   \/ PublishChildren
@@ -491,19 +351,17 @@ OverflowInlinesOrRejects ==
 
 \* @ref LLP 0023#incremental-publish
 StagedHiddenUntilParentPublishes ==
-  parentState # "published" => ("child" \notin announced /\ "stream" \notin announced)
+  parentState \in {"init", "pending", "settledOk", "settledTimeout"} =>
+    ("child" \notin announced /\ "stream" \notin announced)
 
 \* @ref LLP 0023#incremental-publish
-NoChildAnnouncedAfterParentInvalidation ==
-  /\ ~wireChildAfterInvalidation
-  /\ (boxInvalidated /\ parentState = "pruned" =>
-        childState \notin {"pending", "published"} /\
-        streamState \notin {"pending", "buffered", "published"})
+NoChildAnnouncedAfterParentFailure ==
+  parentState \in {"settledFail", "failed", "discarded"} =>
+    ("child" \notin announced /\ "stream" \notin announced)
 
 \* @ref LLP 0023#incremental-publish
-NoBufferedStreamAfterPrune ==
-  /\ ~wireStreamPatchAfterPrune
-  /\ ~(boxInvalidated /\ parentState = "pruned" /\ wireParentPatch)
+FailureStaysInItsUnit ==
+  phase = "done" => succeeded \subseteq delivered
 
 \* @ref LLP 0023#incremental-publish
 DeadlineFoldsStagedChildren ==
@@ -512,7 +370,7 @@ DeadlineFoldsStagedChildren ==
 \* @ref LLP 0023#incremental-publish
 CursorClosedAtEnd ==
   /\ (phase = "done" => ~cursorOpen)
-  /\ (streamState \in {"none", "inlined", "limitErr", "published", "folded", "pruned"} => ~cursorOpen)
+  /\ (streamState \in {"none", "inlined", "limitErr", "published", "folded"} => ~cursorOpen)
 
 \* @ref LLP 0023#incremental-publish
 EventuallyDone ==

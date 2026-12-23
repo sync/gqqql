@@ -27,8 +27,9 @@ property has to catch the fault and the other properties have to pass.
 | [DeliveryDeadline](#delivery-deadlines) | Where does a timeout appear if the deadline passes during a list read? |
 | [SubscriptionOverlap](#subscription-events) | Can a later event finish first? |
 | [Incremental](#incremental-delivery) | Which patches can follow a failed parent? |
-| [IncrementalLifecycle](#incremental-lifecycle-and-batch-boundaries) | How do concurrent invalidation, pruned stream reads, lookahead errors, flush windows, timeouts and `maxFieldErrors` interact? |
-| [IncrementalPublish](#incremental-lifecycle-and-batch-boundaries) | How do nested `@defer`/`@stream` coalescing, `maxPendingIncremental` dynamic inlining, parent null-bubbling pruning and delivery deadline folding interact? |
+| [IncrementalLifecycle](#incremental-lifecycle-and-batch-boundaries) | How do contained failures, cancelled stream reads, lookahead errors, flush windows, timeouts and `maxFieldErrors` interact? |
+| [IncrementalPublish](#incremental-lifecycle-and-batch-boundaries) | How do nested `@defer`/`@stream` coalescing, `maxPendingIncremental` dynamic inlining, contained failures and delivery deadline folding interact? |
+| [IncrementalOverlap](#overlapping-fragments) | When does a field that several deferred fragments select run, arrive and get cancelled? |
 | [StreamBatch](#incremental-lifecycle-and-batch-boundaries) | When a non-null batched stream item fails, which prefix survives and which suffix cancels? |
 | [FieldPolicyGrouping](#cost-grouping) | Does grouped field-policy cost evaluation match naive per-type traversal across derived groups, narrowed return types and the derived-group cap? |
 
@@ -208,19 +209,18 @@ within a stage and transport encoding. See
 [IncrementalLifecycle](IncrementalLifecycle.tla) checks the cross-unit
 lifecycle invariants of `IncrementalDelivery` from the initial stage through a
 sibling `@defer` and `@stream` sharing a nullable parent plus an unrelated
-`@defer` that keeps the delivery open. It explores both announcement orders
-(`@defer` before `@stream` and `@stream` before `@defer`), between-pulls
+`@defer` that keeps the delivery open. It explores between-pulls
 lookahead, `flushWindowMs` arming, consumer `return()`, operation deadlines and
 termination on `maxFieldErrors`, `maxNestedListExpansion` or
 `maxResponseNodes`. The
-`fieldErrorLimit` flag represents their common terminal state. The model checks that a failed `@defer` never
-unblocks a later sibling `@stream`, an already-in-flight read settling after
-its stream is pruned never runs item resolvers, fatal rejections during
+`fieldErrorLimit` flag represents their common terminal state. The model checks
+that a settled `@stream` keeps its outcome beside a failed `@defer`, an
+in-flight read settling after cancellation never runs item resolvers, fatal rejections during
 between-pulls lookahead are stored and delivered (or cleared on `return()`),
 deadline expiry preserves already-completed zero-item or source-errored
 streams, unannounced staged children of settled live parents are folded on
-timeout while invalidated stream batch children are never folded, flush windows
-release immediately on completion, invalidation, deadline or abort, a
+timeout while children of a failed stream batch are never folded, flush windows
+release immediately on completion, failure, deadline or abort, a
 pre-initial limit trip returns without opening a stream, and a
 post-initial limit trip cancels flush timers, cursors and in-flight
 stages, emits no further patches or child announcements, and completes all
@@ -228,15 +228,14 @@ remaining announced pending IDs with `hasNext: false`.
 
 [IncrementalPublish](IncrementalPublish.tla) checks nested `@defer`/`@stream`
 coalescing, `maxPendingIncremental` dynamic inlining (`cap` in `{1, 2, 4}` for
-bounded and unbounded streams), parent null-bubbling pruning of staged,
-announced and buffered children across both `settled` batch orders
-(`parentFirst` and `siblingFirst`), and delivery deadline expiry during nested
+bounded and unbounded streams), failures of a parent, sibling or child, alone
+or coalesced with the units beside them, and delivery deadline expiry during nested
 publication. It checks that reserved and announced pending counts stay within
 `maxPendingIncremental`, reservations stay balanced and return to zero on
 completion, overflow defers and bounded streams inline while unbounded overflow
 streams fail with `OPERATION_LIMIT_EXCEEDED`, staged children remain hidden
-until their parent publishes and are never announced after parent invalidation,
-pruned buffered streams never emit patches, deadline expiry folds staged
+until their parent publishes and are never announced after their parent fails,
+every unit that settled is delivered whatever fails beside it, deadline expiry folds staged
 children of settled parents instead of announcing or dropping them, stream
 cursors close on every exit path, and delivery finishes under weak fairness.
 
@@ -248,6 +247,19 @@ resolves to `null`. The model checks that a non-null batch treats an
 their signals, immediately aborts and cancels all suffix items without waiting
 for them to resolve before finishing the batch, and discards staged nested work
 when a non-null item failure terminates the batch.
+
+## Overlapping fragments
+
+[IncrementalOverlap](IncrementalOverlap.tla) checks fields that several deferred
+fragments select. F and G are siblings and N is nested in F. Each can have fields
+of its own, F shares fields with G, and G shares fields with N. Every
+combination of absent parts is explored, along with each order of starts,
+settlements, failures and completions. The model checks that a shared part runs once and arrives once, a
+completed fragment has all its fields, a failure cancels only work that no live
+fragment selects, and N stays hidden until F completes. N is never announced if
+nothing is left for it to deliver. Under weak fairness every fragment settles.
+Parts nested in shared objects, batching, `maxPending` and deadlines are left to
+the execution suites.
 
 ## Cost grouping
 

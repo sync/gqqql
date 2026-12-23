@@ -8,10 +8,18 @@ import { createFetchHandler } from '@gqqql/runtime/fetch';
 import { deferredPromise } from '../helpers/deferred';
 
 export const incrementalLifecycle = {
-  states: ['preLimit', 'postLimit', 'syncDeferPrune', 'published', 'timedOut', 'returned'],
-  run(_, plan, delays, observe) {
+  states: ['preLimit', 'postLimit', 'syncDeferFail', 'published', 'timedOut', 'returned'],
+  async run(_, plan, delays, observe) {
     const api = createGraphQL({ features: { incrementalDelivery: true } });
-    return runIncrementalLifecycle(api, plan, delays, observe);
+    for (const streamFirst of [false, true]) {
+      const syncDeferFail = !streamFirst && plan.deferOutcome === 'fail' && !plan.deadline;
+      await runIncrementalLifecycle(
+        api,
+        { ...plan, streamFirst, syncDeferFail, useFlush: plan.useFlush || syncDeferFail },
+        delays,
+        observe,
+      );
+    }
   },
 };
 
@@ -136,10 +144,12 @@ export async function runIncrementalLifecycle(api, plan, _delays, observe) {
       });
       const responsePromise = handle(req);
       await turn();
-      if (streamOutcome === 'bufEmptyEnd') pullGate.resolve({ done: true, value: undefined });
-      else if (streamOutcome === 'bufSourceErr') pullGate.reject(new Error('stream source err'));
-      else if (streamOutcome === 'bufItemWithChild') pullGate.resolve({ done: false, value: { id: 1 } });
-      else pullGate.resolve({ done: false, value: null });
+      if (streamPulls) {
+        if (streamOutcome === 'bufEmptyEnd') pullGate.resolve({ done: true, value: undefined });
+        else if (streamOutcome === 'bufSourceErr') pullGate.reject(new Error('stream source err'));
+        else if (streamOutcome === 'bufItemWithChild') pullGate.resolve({ done: false, value: { id: 1 } });
+        else pullGate.resolve({ done: false, value: null });
+      }
       otherGate.resolve('ok');
       const response = await responsePromise;
       const frames = parseSseFrames(await response.text());
@@ -151,6 +161,16 @@ export async function runIncrementalLifecycle(api, plan, _delays, observe) {
         ...(f.completed ?? []).flatMap(c => c.errors ?? []),
       ]);
       assert.ok(allErrors.some(e => e.extensions?.code === 'OPERATION_TIMEOUT'));
+      if (deferOutcome === 'timeout') {
+        const { id } = frames.flatMap(f => f.pending ?? []).find(entry => entry.label === 'dA');
+        const own = frames
+          .flatMap(f => [...(f.incremental ?? []), ...(f.completed ?? [])])
+          .filter(entry => entry.id === id);
+        assert.ok(
+          own.flatMap(entry => entry.errors ?? []).some(e => e.extensions?.code === 'OPERATION_TIMEOUT'),
+          'a deferred fragment that times out reports it under its own ID',
+        );
+      }
       observe('timedOut', true);
     } finally {
       spy.mockRestore();
@@ -200,19 +220,47 @@ export async function runIncrementalLifecycle(api, plan, _delays, observe) {
       return;
     }
 
+    const settleStream = () => {
+      if (streamOutcome === 'bufEmptyEnd') pullGate.resolve({ done: true, value: undefined });
+      else if (streamOutcome === 'bufSourceErr') pullGate.reject(new Error('stream source err'));
+      else if (streamOutcome === 'bufItemWithChild') pullGate.resolve({ done: false, value: { id: 1 } });
+      else pullGate.resolve({ done: false, value: null });
+    };
+
+    const checkStreamKeepsOutcome = payloads => {
+      const { id } = initial.value.pending.find(entry => entry.label === 'sA');
+      const items = payloads
+        .flatMap(payload => payload.incremental ?? [])
+        .filter(entry => entry.id === id)
+        .flatMap(entry => entry.items);
+      const completed = payloads
+        .flatMap(payload => payload.completed ?? [])
+        .filter(entry => entry.id === id);
+      assert.deepEqual(items.map(item => item.id), streamOutcome === 'bufItemWithChild' ? [1] : []);
+      assert.equal(completed.length, 1);
+      assert.equal(
+        completed[0].errors?.length ?? 0,
+        streamOutcome === 'bufSourceErr' || streamOutcome === 'bufFailedBatchWithChild' ? 1 : 0,
+      );
+    };
+
     if (syncDeferFail) {
-      // NOTE(@kitten): Sync failing defer settles inside pump(), avoiding flushWindowMs while suppressing the sibling stream.
-      const nextRead = stream.next();
-      await Promise.resolve();
-      assert.equal(streamPulls, 0, 'Sync failing defer must suppress sibling stream pull');
+      const firstSubsequent = await stream.next();
+      assert.equal(streamPulls, 1, 'Sync failing defer must not stop the sibling stream');
       assert.equal(vi.getTimerCount(), 0, 'Sync failing defer must not arm flushWindowMs timer');
-      const firstSubsequent = await nextRead;
       assert.equal(firstSubsequent.done, false);
+      const { id } = initial.value.pending.find(entry => entry.label === 'dA');
+      assert.deepEqual(firstSubsequent.value.completed.map(entry => entry.id), [id]);
+      assert.equal(firstSubsequent.value.completed[0].errors.length, 1);
+      settleStream();
       otherGate.resolve('ok');
-      let step = await stream.next();
-      while (!step.done) step = await stream.next();
-      assert.equal(streamPulls, 0);
-      assert.equal(itemResolvers, 0);
+      const payloads = [];
+      const rest = (async () => {
+        for await (const payload of stream) payloads.push(payload);
+      })();
+      await vi.advanceTimersByTimeAsync(20);
+      await rest;
+      checkStreamKeepsOutcome(payloads);
 
       // NOTE(@kitten): Sync succeeding defer with a pending sibling arms flushWindowMs inside pump().
       const siblingGate = deferredPromise();
@@ -236,9 +284,8 @@ export async function runIncrementalLifecycle(api, plan, _delays, observe) {
       const flushed = await pendingFlush;
       assert.equal(flushed.done, false);
       siblingGate.resolve('done');
-      let rest = await syncStream.next();
-      while (!rest.done) rest = await syncStream.next();
-      observe('syncDeferPrune', true);
+      while (!(await syncStream.next()).done);
+      observe('syncDeferFail', true);
       return;
     }
 
@@ -268,16 +315,14 @@ export async function runIncrementalLifecycle(api, plan, _delays, observe) {
     if (deferOutcome === 'fail') deferGate.resolve(null);
     else deferGate.resolve('ok');
 
-    if (streamOutcome === 'bufEmptyEnd') pullGate.resolve({ done: true, value: undefined });
-    else if (streamOutcome === 'bufSourceErr') pullGate.reject(new Error('stream source err'));
-    else if (streamOutcome === 'bufItemWithChild') pullGate.resolve({ done: false, value: { id: 1 } });
-    else pullGate.resolve({ done: false, value: null });
+    settleStream();
 
     otherGate.resolve('ok');
     childGate.resolve({ note: 'n' });
     if (useFlush) vi.advanceTimersByTime(10);
     await readLoop;
     assert.equal(frames.at(-1).hasNext, false);
+    checkStreamKeepsOutcome(frames);
     observe('published', true);
   } finally {
     deferGate.resolve('ok');

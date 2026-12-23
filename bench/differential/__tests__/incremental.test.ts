@@ -25,7 +25,7 @@ const stockSchema = new stock.GraphQLSchema({
 const implementations = ['native', 'shim', 'stock'] as const;
 type Implementation = typeof implementations[number];
 const cases = [
-  'nested', 'defer-contained', 'defer-terminal', 'defer-prunes',
+  'nested', 'defer-contained', 'defer-terminal', 'defer-sibling',
   'stream-contained', 'stream-terminal', 'stream-source',
 ] as const;
 type DeliveryCase = typeof cases[number];
@@ -241,9 +241,9 @@ async function delivery(seed: number, kind: DeliveryCase) {
   const delayed = (seed & 4) !== 0;
   const alias = seed & 8 ? 'display' : 'card';
   const label = `later_${seed}`;
-  const withStream = kind.startsWith('stream') || kind === 'defer-prunes';
+  const withStream = kind.startsWith('stream') || kind === 'defer-sibling';
   const stream = `rows: ${kind === 'stream-terminal' ? 'strict' : 'loose'}
-    @stream(if: $run, initialCount: $start, label: "${kind === 'defer-prunes' ? 'sibling' : label}") { entry: token }`;
+    @stream(if: $run, initialCount: $start, label: "${kind === 'defer-sibling' ? 'sibling' : label}") { entry: token }`;
   const request = kind === 'nested'
     ? `query($run: Boolean!) { ${alias}: view { head ... @defer(if: $run, label: "${label}") {
         nested: box { value ... @defer(label: "inner") { extra } }
@@ -265,7 +265,6 @@ async function delivery(seed: number, kind: DeliveryCase) {
   const data: { head: number; rows?: { entry: number }[] } = { head: value };
   const variables = withStream ? { run: true, start } : { run: true };
   const view: Record<string, unknown> = { head: value };
-  let referenceGroups = expectedGroups;
   let sourceActivity: { pulls: number; returns: number } | undefined;
   const initial = [label];
   if (kind === 'nested') {
@@ -279,12 +278,11 @@ async function delivery(seed: number, kind: DeliveryCase) {
     expected.deferred.push({
       data: { late: null }, errors: [{ message, path: [alias, 'late', 'value'] }],
     });
-  } else if (kind === 'defer-terminal' || kind === 'defer-prunes') {
+  } else if (kind === 'defer-terminal' || kind === 'defer-sibling') {
     view.required = error;
     expected.terminal.push({ message, path: [alias, 'late'] });
-    if (kind === 'defer-prunes') {
+    if (kind === 'defer-sibling') {
       const sibling = group('sibling', [alias, 'rows'], start);
-      const referenceSibling = group('sibling', [alias, 'rows'], start);
       const length = start + 2;
       const rows = Array.from({ length }, (_, index) => ({ token: value + index + 1 }));
       const activity = sourceActivity = { pulls: 0, returns: 0 };
@@ -305,10 +303,9 @@ async function delivery(seed: number, kind: DeliveryCase) {
       };
       data.rows = rows.slice(0, start).map(({ token }) => ({ entry: token }));
       for (let index = start; index < length; index++) {
-        referenceSibling.items.push({ index, value: { entry: rows[index].token }, errors: [] });
+        sibling.items.push({ index, value: { entry: rows[index].token }, errors: [] });
       }
       expectedGroups.push(sibling);
-      referenceGroups = [expected, referenceSibling];
       initial.push('sibling');
     }
   } else if (kind === 'stream-source') {
@@ -366,19 +363,16 @@ async function delivery(seed: number, kind: DeliveryCase) {
       const parts = await open(implementation, request, variables, { view, retained: value + 10 });
       try {
         const frames = await observe(implementation, parts, { [alias]: data, retained: value + 10 }, initial,
-          implementation === 'stock' ? referenceGroups : expectedGroups);
+          expectedGroups);
         if (implementation === 'native') nativeFrames = frames;
         if (implementation === 'shim') assert.deepEqual(frames, nativeFrames);
-        if (kind === 'defer-prunes') {
-          if (implementation === 'stock') {
-            const fatalId = frames.initialPending?.find(pending => pending.label === label)?.id;
-            const siblingId = frames.initialPending?.find(pending => pending.label === 'sibling')?.id;
-            const fatalFrame = frames.frames.findIndex(frame => frame.completed?.includes(fatalId ?? ''));
-            assert.ok(fatalFrame >= 0 && frames.frames.slice(fatalFrame)
-              .some(frame => frame.patches?.some(patch => patch.id === siblingId)));
-          } else {
-            assert.deepEqual(sourceActivity, { pulls: start, returns: 1 });
-          }
+        if (kind === 'defer-sibling') {
+          const fatalId = frames.initialPending?.find(pending => pending.label === label)?.id;
+          const siblingId = frames.initialPending?.find(pending => pending.label === 'sibling')?.id;
+          const fatalFrame = frames.frames.findIndex(frame => frame.completed?.includes(fatalId ?? ''));
+          assert.ok(fatalFrame >= 0 && frames.frames.slice(fatalFrame)
+            .some(frame => frame.patches?.some(patch => patch.id === siblingId)));
+          assert.deepEqual(sourceActivity, { pulls: start + 3, returns: 0 });
         }
         if (kind === 'stream-source') assert.deepEqual(sourceActivity, { pulls: start + 2, returns: 1 });
       } finally {

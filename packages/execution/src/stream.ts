@@ -72,6 +72,21 @@ export class StreamCancellation implements AbortSource {
   }
 }
 
+export interface StageSignalHolder {
+  stageSignal?: StreamCancellation;
+  stageAborted?: boolean;
+  stageReason?: unknown;
+  readonly deliverySignal?: StreamCancellation;
+}
+
+export function abortStageHolder(holder: StageSignalHolder | undefined, reason?: unknown): void {
+  if (!holder || holder.stageAborted) return;
+  holder.stageAborted = true;
+  const { deliverySignal } = holder;
+  holder.stageReason = deliverySignal?.aborted ? deliverySignal.reason : reason;
+  holder.stageSignal?.abort(reason);
+}
+
 type Result = IteratorResult<ExecutionResult>;
 interface Read {
   resolve(result: Result): void;

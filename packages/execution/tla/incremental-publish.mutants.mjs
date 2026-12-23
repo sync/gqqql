@@ -6,11 +6,11 @@ export default [
     replace: '           childReserved == TRUE',
   },
   {
-    name: 'leak staged child reservations when coalesced sibling invalidation prunes them',
+    name: 'leak the reservation of a failed unit',
     property: 'ReservationBalanced',
-    find: '       /\\ pending\' = {}\n       /\\ reserved\' = 0\n       /\\ cursorOpen\' = FALSE\n       /\\ boxInvalidated\' = TRUE\n       /\\ wireParentPatch\' = (wireParentPatch \\/ order = "parentFirst")',
+    find: "     /\\ reserved' = reserved - Cardinality(units)",
     replace:
-      '       /\\ pending\' = {}\n       /\\ reserved\' = StagedCount\n       /\\ cursorOpen\' = FALSE\n       /\\ boxInvalidated\' = TRUE\n       /\\ wireParentPatch\' = (wireParentPatch \\/ order = "parentFirst")',
+      "     /\\ reserved' = reserved - Cardinality(units) + (IF siblingState = \"settledFail\" THEN 1 ELSE 0)",
   },
   {
     name: 'blindly inline an unbounded nested stream when maxPendingIncremental overflows',
@@ -26,31 +26,43 @@ export default [
       '          /\\ announced\' = announced \\cup (IF childReserved THEN {"child"} ELSE {})',
   },
   {
-    name: 'announce staged children of parent despite sibling invalidation in the same coalesced batch',
-    property: 'NoChildAnnouncedAfterParentInvalidation',
-    find: '       /\\ wireChildAfterInvalidation\' = wireChildAfterInvalidation',
+    name: 'announce children of a parent that failed',
+    property: 'NoChildAnnouncedAfterParentFailure',
+    find: "     /\\ announced' = announced \\cup newAnnounced",
     replace:
-      '       /\\ wireChildAfterInvalidation\' = (wireChildAfterInvalidation \\/ (order = "parentFirst" /\\ HasStaged))',
+      "     /\\ announced' = announced \\cup newAnnounced \\cup (IF \"parent\" \\in units /\\ ~parentOk THEN {\"child\"} ELSE {})",
   },
   {
-    name: 'emit a buffered nested stream patch after nested child non-null failure prunes the boundary',
-    property: 'NoBufferedStreamAfterPrune',
-    find: '          /\\ wireStreamPatchAfterPrune\' = wireStreamPatchAfterPrune',
+    name: 'discard a settled parent when its sibling fails in the same batch',
+    property: 'FailureStaysInItsUnit',
+    find: '          delivered \\cup (IF parentOk THEN {"parent"} ELSE {})',
     replace:
-      '          /\\ wireStreamPatchAfterPrune\' = (wireStreamPatchAfterPrune \\/ streamState = "buffered")',
+      '          delivered \\cup (IF parentOk /\\ siblingState # "settledFail" THEN {"parent"} ELSE {})',
+  },
+  {
+    name: 'discard a buffered nested stream when the defer beside it fails',
+    property: 'FailureStaysInItsUnit',
+    find: '             (IF StreamReady THEN {"stream"} ELSE {})\n        /\\ phase\'',
+    replace:
+      '             (IF StreamReady /\\ childState # "settledFail" THEN {"stream"} ELSE {})\n        /\\ phase\'',
+  },
+  {
+    name: 'discard settled results when the deadline expires',
+    property: 'FailureStaysInItsUnit',
+    find: "  /\\ delivered' = delivered \\cup (succeeded \\cap pending)",
+    replace: "  /\\ delivered' = delivered",
   },
   {
     name: 'drop unannounced staged children of a settled parent on deadline expiry instead of folding',
     property: 'DeadlineFoldsStagedChildren',
-    find: '       /\\ wireChildrenFolded\' = (wireChildrenFolded \\/ HasStaged)',
-    replace: '       /\\ wireChildrenFolded\' = wireChildrenFolded',
+    find: "  /\\ wireChildrenFolded' = HasStaged",
+    replace: "  /\\ wireChildrenFolded' = wireChildrenFolded",
   },
   {
-    name: 'leave the nested stream cursor open when coalesced sibling invalidation prunes staged work',
+    name: 'leave the nested stream cursor open when the deadline folds it',
     property: 'CursorClosedAtEnd',
-    find: '       /\\ pending\' = {}\n       /\\ reserved\' = 0\n       /\\ cursorOpen\' = FALSE\n       /\\ boxInvalidated\' = TRUE\n       /\\ wireParentPatch\' = (wireParentPatch \\/ order = "parentFirst")',
-    replace:
-      '       /\\ pending\' = {}\n       /\\ reserved\' = 0\n       /\\ cursorOpen\' = cursorOpen\n       /\\ boxInvalidated\' = TRUE\n       /\\ wireParentPatch\' = (wireParentPatch \\/ order = "parentFirst")',
+    find: "  /\\ reserved' = 0\n  /\\ cursorOpen' = FALSE\n  /\\ wireTimedOut' = TRUE",
+    replace: "  /\\ reserved' = 0\n  /\\ cursorOpen' = cursorOpen\n  /\\ wireTimedOut' = TRUE",
   },
   {
     name: 'stall deadline completion when parent is still pending',

@@ -973,7 +973,7 @@ it('F59: enforces maxFieldErrors across incremental initial, deferred, streamed 
   expect(await sub.next()).toEqual({ done: true, value: undefined });
 });
 
-it('drains >1024 concurrently settled incremental stages with head-cursor chunking and cross-chunk invalidation', async () => {
+it('drains >1024 concurrently settled incremental stages with head-cursor chunking and a contained failure', async () => {
   const schema = withIncrementalDirectives(
     buildTestSchema(`
       type Query {
@@ -1001,7 +1001,7 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
   );
 
   const boomGate = deferredPromise<string | null>();
-  const victimGate = deferredPromise<string>();
+  const siblingGate = deferredPromise<string>();
   const tailGate = deferredPromise<void>();
   const firstCount = 3071;
   const tailCount = 10;
@@ -1014,7 +1014,7 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
       document: parse(`{
         box {
           tag
-          child { ... @defer(label: "victim") { ok } }
+          child { ... @defer(label: "sibling") { ok } }
           ... @defer(label: "boom") { must }
         }
         first {
@@ -1033,7 +1033,7 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
       },
       plainResolvers: {
         'Box.must': () => boomGate.promise,
-        'Child.ok': () => victimGate.promise,
+        'Child.ok': () => siblingGate.promise,
         'Item.value': parent => (parent as { id: number }).id * 10,
         'TailItem.value': async parent => {
           await tailGate.promise;
@@ -1054,9 +1054,9 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
   const pending = initial.value.pending ?? [];
   expect(pending).toHaveLength(firstCount + tailCount + 2);
 
-  const victimId = pending.find(entry => entry.label === 'victim')?.id;
+  const siblingId = pending.find(entry => entry.label === 'sibling')?.id;
   const boomId = pending.find(entry => entry.label === 'boom')?.id;
-  expect(victimId).toBeDefined();
+  expect(siblingId).toBeDefined();
   expect(boomId).toBeDefined();
 
   const chunk1 = await stream.next();
@@ -1069,7 +1069,7 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
   boomGate.resolve(null);
   await Promise.resolve();
   await Promise.resolve();
-  victimGate.resolve('discarded');
+  siblingGate.resolve('kept');
   await Promise.resolve();
   await Promise.resolve();
   tailGate.resolve();
@@ -1088,7 +1088,7 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
   if (chunk3.done || !('completed' in chunk3.value)) return;
   expect(chunk3.value.hasNext).toBe(true);
   expect(chunk3.value.incremental).toHaveLength(1023);
-  expect(chunk3.value.completed).toHaveLength(1025);
+  expect(chunk3.value.completed).toHaveLength(1024);
   expect(chunk3.value.completed?.find(entry => entry.id === boomId)?.errors).toEqual([
     {
       path: ['box', 'must'],
@@ -1096,15 +1096,15 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
       extensions: { coordinate: 'Box.must' },
     },
   ]);
-  expect(chunk3.value.completed?.find(entry => entry.id === victimId)).toEqual({ id: victimId });
 
   const chunk4 = await stream.next();
   expect(chunk4.done).toBe(false);
   if (chunk4.done || !('completed' in chunk4.value)) return;
   expect(chunk4.value.hasNext).toBe(false);
-  expect(chunk4.value.incremental).toHaveLength(tailCount);
-  expect(chunk4.value.completed).toHaveLength(tailCount);
-  expect(chunk4.value.completed?.some(entry => entry.id === victimId)).toBe(false);
+  expect(chunk4.value.incremental).toHaveLength(tailCount + 1);
+  expect(chunk4.value.incremental?.[0]).toEqual({ id: siblingId, data: { ok: 'kept' } });
+  expect(chunk4.value.completed).toHaveLength(tailCount + 1);
+  expect(chunk4.value.completed?.[0]).toEqual({ id: siblingId });
 
   expect(await stream.next()).toEqual({ done: true, value: undefined });
 
@@ -1112,7 +1112,7 @@ it('drains >1024 concurrently settled incremental stages with head-cursor chunki
   for (const payload of [chunk1.value, chunk2.value, chunk3.value, chunk4.value]) {
     if (!('incremental' in payload)) continue;
     for (const patch of payload.incremental ?? []) {
-      expect(patch.id).not.toBe(victimId);
+      if (patch.id === siblingId) continue;
       expect(patch.id).not.toBe(boomId);
       if ('data' in patch) deliveredValues.push((patch.data as { value: number }).value);
     }

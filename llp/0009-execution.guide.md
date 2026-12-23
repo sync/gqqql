@@ -163,7 +163,8 @@ abstract-type resolution, deadlines, cancellation and response state.
 For incremental documents, recipes may additionally retain fixed
 incremental field partitions and deferred scopes (when neither inclusion
 nor any `@defer` argument literal depends on variables) within the same per-document
-byte budget. Collect scopes that cross a parameterized spread per request,
+byte budget. Partition [overlapping fragments](0010-incremental-delivery.guide.md#overlapping-fragments)
+per delivery. Collect scopes that cross a parameterized spread per request,
 including omitted arguments with defaults. Keep fixed parents and bind
 locals anew. For ordinary queries without fragment bindings, a flat root
 of distinct field keys with at least one unconditional field can retain

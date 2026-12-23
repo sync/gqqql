@@ -30,12 +30,29 @@ import {
   FragmentArgumentError,
   rootFieldSchedule,
   type CollectionStop,
+  type FragmentHosts,
   type FieldPlan,
+  type IncrementalSelection,
   type OperationPlan,
+  type OverlapGroup,
+  type OverlapSelection,
   type SelectionScope,
 } from './plan';
-import { onAbort, type AbortSource, StreamCancellation } from './stream';
-import type { IncrementalDelivery, StageCollector, StageSignalHolder } from './incremental';
+import {
+  abortStageHolder,
+  onAbort,
+  type AbortSource,
+  type StageSignalHolder,
+  StreamCancellation,
+} from './stream';
+import type {
+  FragmentScope,
+  IncrementalDelivery,
+  KnownHosts,
+  OverlapClaims,
+  OverlapTarget,
+  StageCollector,
+} from './incremental';
 import { canProjectArrays, responseRecord, wideResponseThreshold } from './projector';
 import { expansionBudget, isList, type ExpansionBudget } from './expansion';
 import { tryDepthCompletion } from './depth';
@@ -165,7 +182,7 @@ export interface Position {
 
 type ScalarResume = readonly [number, unknown, Position?];
 
-interface Target {
+export interface Target {
   readonly position: Position;
   readonly source: unknown;
   readonly data: Data;
@@ -383,7 +400,6 @@ interface SignalScope {
   readonly controller: AbortController;
   positions: readonly Position[];
   batchPositions?: readonly Position[];
-  basePath?: ResponsePath;
   owner?: ResolverState;
   hasCursors?: boolean;
   sharedIndexed?: boolean;
@@ -514,6 +530,17 @@ export function isAlive(position: Position): boolean {
   return true;
 }
 
+// @ref LLP 0010#overlapping-fragments
+function isKnownAlive(position: Position, known: Map<Position, boolean>): boolean {
+  let found: Position | undefined = position;
+  while (found && !found.dead && !known.has(found)) found = found.parent;
+  const live = !found || known.get(found) === true;
+  for (let passed = position; passed !== found && passed; passed = passed.parent!) {
+    known.set(passed, live);
+  }
+  return live;
+}
+
 // @ref LLP 0009#executor
 function pruneColumn(column: PendingColumn): boolean {
   for (let i = 0; i < column.positions.length; i++) {
@@ -631,7 +658,7 @@ function sharedAlive(scope: SignalScope, boundary?: ResponsePath): boolean {
   const length = positions.length;
   const hasCursors = scope.hasCursors;
   const finished = scope.owner?.finished;
-  const basePath = scope.basePath;
+  const basePath = boundary && scope.owner?.basePath;
   let index = scope.batchLive ?? 0;
   let permanent = true;
   while (index < length) {
@@ -690,11 +717,17 @@ function lowestCommonAncestor(a: Position, b: Position): Position {
   return left;
 }
 
-function commonAncestor(positions: readonly Position[]): Position {
+export function commonAncestor(positions: readonly Position[]): Position {
   let lca = positions[0];
-  for (let i = 1; i < positions.length; i++) {
-    lca = lowestCommonAncestor(lca, positions[i]);
-    if (!lca.parent) break;
+  let passed: Set<Position> | undefined;
+  for (let i = 1; i < positions.length && lca.parent; i++) {
+    let position = positions[i];
+    if (position.parent === lca) continue;
+    while (position.depth > lca.depth && !passed?.has(position)) {
+      (passed ??= new Set()).add(position);
+      position = position.parent!;
+    }
+    if (position.depth <= lca.depth) lca = lowestCommonAncestor(lca, position);
   }
   return lca;
 }
@@ -844,18 +877,92 @@ class SignalScopes {
   }
 }
 
-function path(position: Position): Key[] {
-  const keys = new Array<Key>(position.depth);
-  let index = position.depth;
-  for (let current = position; current.parent; current = current.parent) {
-    keys[--index] = current.key;
-  }
+function path(position: Position, start = 0): Key[] {
+  const keys = new Array<Key>(position.depth - start);
+  let index = keys.length;
+  for (let current = position; index; current = current.parent!) keys[--index] = current.key;
   return keys;
 }
 
 function fullPath(position: Position, basePath: ResponsePath | undefined): ResponsePath {
   const tail = path(position);
   return basePath ? [...basePath, ...tail] : tail;
+}
+
+// @ref LLP 0010#overlapping-fragments
+export interface PathLink {
+  readonly parent: PathLink | undefined;
+  readonly keys: ResponsePath;
+  readonly depth: number;
+  readonly listDepth: number;
+}
+
+function linkedPath(link: PathLink, start = 0): Key[] {
+  const path = new Array<Key>(link.depth - start);
+  let index = path.length;
+  for (let current: PathLink | undefined = link; index && current; current = current.parent) {
+    const { keys } = current;
+    for (let i = keys.length; index && i;) path[--index] = keys[--i];
+  }
+  return path;
+}
+
+// @ref LLP 0010#overlapping-fragments
+export class StagePaths {
+  itemBoundary = false;
+  readonly depth: number;
+  private links?: WeakMap<Position, PathLink>;
+
+  constructor(
+    readonly base: ResponsePath | undefined,
+    readonly boundary: ResponsePath | undefined,
+    readonly origin: PathLink | undefined,
+  ) {
+    this.depth = origin ? origin.depth : base ? base.length : 0;
+  }
+
+  of(position: Position): ResponsePath {
+    return this.beneath(0, position);
+  }
+
+  beneath(depth: number, position: Position): ResponsePath {
+    const { origin, base } = this;
+    if (depth >= this.depth) return path(position, depth - this.depth);
+    return fullPath(position, origin ? linkedPath(origin, depth) : base!.slice(depth));
+  }
+
+  linkTo(position: Position): PathLink {
+    const links = (this.links ??= new WeakMap());
+    const missing: Position[] = [];
+    let link: PathLink | undefined;
+    let current: Position | undefined = position;
+    while (current && !(link = links.get(current))) {
+      missing.push(current);
+      current = current.parent;
+    }
+
+    for (let index = missing.length - 1; index >= 0; index--) {
+      const { parent, key, depth, listDepth } = missing[index];
+      const keys = parent ? [key] : (this.base ?? []);
+      link = (!parent && this.origin) || {
+        parent: link,
+        keys,
+        depth: this.depth + depth,
+        listDepth,
+      };
+      links.set(missing[index], link);
+    }
+
+    return link!;
+  }
+
+  boundaryOf(position: Position): ResponsePath {
+    let boundary = position;
+    while (boundary.required && boundary.parent) boundary = boundary.parent;
+    const { parent } = boundary;
+    if (this.boundary && (!parent || (this.itemBoundary && !parent.parent))) return this.boundary;
+    return this.of(this.itemBoundary && parent && !parent.parent ? parent : boundary);
+  }
 }
 
 function positionSignalAlive(position: Position): boolean {
@@ -873,7 +980,11 @@ function signalFor(
   batch = false,
 ): AbortSignal {
   const controller = new AbortController();
-  if (!state.stageAborted && positions.some(positionSignalAlive)) {
+  if (state.stageAborted) {
+    controller.abort(state.stageReason);
+    return controller.signal;
+  }
+  if (positions.some(positionSignalAlive)) {
     const scope: SignalScope = batch
       ? { controller, positions, batchPositions: positions, anchor }
       : { controller, positions, anchor };
@@ -882,10 +993,9 @@ function signalFor(
   } else {
     controller.abort();
   }
-  const stageSignal =
-    state.stageTracked && !state.stageAborted
-      ? (state.stageSignal ??= new StreamCancellation())
-      : undefined;
+  const stageSignal = state.stageTracked
+    ? (state.stageSignal ??= new StreamCancellation())
+    : undefined;
   if (stageSignal && state.deliverySignal) {
     return AbortSignal.any([state.deliverySignal.signal, controller.signal, stageSignal.signal]);
   }
@@ -1529,8 +1639,10 @@ export class Engine<Context> {
   private scheduled = false;
   private finished = false;
   private readonly returnedErrors: boolean;
-  private itemBoundary = false;
   private itemPositions: Position[] | undefined;
+  private fragments?: Map<Position, FragmentScope | undefined>;
+  claims?: OverlapClaims;
+  readonly paths: StagePaths;
 
   constructor(
     private readonly plan: OperationPlan,
@@ -1541,9 +1653,10 @@ export class Engine<Context> {
     private cancellation: AbortSource | undefined = options.signal,
     private readonly asyncLists = false,
     private readonly delivery?: IncrementalDelivery<Context>,
-    private readonly basePath?: ResponsePath,
-    private readonly baseBoundary?: ResponsePath,
-    private readonly stage?: StageCollector,
+    basePath?: ResponsePath,
+    baseBoundary?: ResponsePath,
+    private stage?: StageCollector,
+    origin?: PathLink,
   ) {
     if (plan.bindings || plan.delivery) {
       const resolve = this.resolveRecord;
@@ -1559,7 +1672,8 @@ export class Engine<Context> {
     const data: Data = { ...emptyResponse, __proto__: null };
     this.result = { data };
     this.expansion = delivery ? delivery.expansion : expansionBudget(options, plan);
-    let listDepth = 0;
+    this.paths = new StagePaths(basePath, baseBoundary, origin);
+    let listDepth = origin ? origin.listDepth : 0;
     if (basePath) for (const key of basePath) if (typeof key === 'number') listDepth++;
     this.rootPosition = createPosition(undefined, 'data', false, this.result, 'data', listDepth);
   }
@@ -1632,6 +1746,96 @@ export class Engine<Context> {
     return this.start();
   }
 
+  // @ref LLP 0010#overlapping-fragments
+  runOverlap(
+    { fields, failure, coordinate }: OverlapGroup,
+    targets: readonly OverlapTarget[],
+    root: Position,
+  ): PromiseOrValue<ExecutionResult> {
+    const copies = new Map([[root, this.rootPosition]]);
+    const copy = (origin: Position): Position => {
+      const missing: Position[] = [];
+      let copied: Position | undefined;
+      for (let position = origin; !copied; position = position.parent!) {
+        copied = copies.get(position);
+        if (!copied) missing.push(position);
+      }
+
+      for (let index = missing.length - 1; index >= 0; index--) {
+        const position = missing[index];
+        copied = createPosition(copied, position.key, true, releasedTarget);
+        copies.set(position, copied);
+      }
+      return copied;
+    };
+    const records = targets.map(({ position: origin, source, data, fragments }) => {
+      const position = copy(origin);
+      if (fragments) (this.fragments ??= new Map()).set(position, fragments);
+      return { position, source, data };
+    });
+    this.checkDepthDeadline();
+    if (failure) {
+      for (const { position } of records) {
+        if (this.deadlineMisses) this.deadlineMisses.add(position);
+        else this.failCollection(position, failure, coordinate);
+      }
+    }
+    for (const field of fields) this.resolveField(field, records);
+    return this.start();
+  }
+
+  private deferOverlap(
+    overlap: OverlapSelection,
+    type: ObjectType,
+    records: readonly Target[],
+  ): Target[] | undefined {
+    let overflow: Target[] | undefined;
+    for (const record of records) {
+      if (!this.keeps(record.position)) continue;
+
+      const visible = this.visibleFragments(record.position);
+      const fragments = this.delivery!.deferOverlap(
+        overlap,
+        type,
+        record,
+        visible,
+        this,
+        this.stage!,
+      );
+      if (fragments === false) (overflow ??= []).push(record);
+      else if (fragments !== visible) this.fragments!.set(record.position, fragments);
+    }
+    return overflow;
+  }
+
+  private visibleFragments(position: Position): FragmentScope | undefined {
+    const known = (this.fragments ??= new Map());
+    let found: Position | undefined = position;
+    while (found && !known.has(found)) found = found.parent;
+    const visible = found && known.get(found);
+    for (let passed: Position | undefined = position; passed !== found; passed = passed!.parent) {
+      known.set(passed!, visible);
+    }
+
+    return visible;
+  }
+
+  private dropDeadParts(): void {
+    if (!this.stage?.parts || (!this.errors && !this.deadlineMisses)) return;
+    const known = new Map<Position, boolean>();
+    for (const parts of this.stage.parts.values()) {
+      for (const part of parts) {
+        const { targets } = part;
+        let live = 0;
+        for (const target of targets) {
+          if (isKnownAlive(target.position, known)) targets[live++] = target;
+        }
+        targets.length = live;
+        if (!live) part.unclaim();
+      }
+    }
+  }
+
   runItem(
     field: FieldPlan,
     type: TypeRef,
@@ -1664,7 +1868,7 @@ export class Engine<Context> {
     readonly result: ExecutionResult;
   }> {
     const required = type.kind === Kind.NonNullType;
-    this.itemBoundary = required;
+    this.paths.itemBoundary = required;
     const items = new Array<unknown>(sources.length);
     const positions = new Array<Position>(sources.length);
     if (required) this.itemPositions = positions;
@@ -1760,15 +1964,8 @@ export class Engine<Context> {
   }
 
   cancelStage(): void {
-    if (this.views) {
-      this.views.stageAborted = true;
-      this.views.stageSignal?.abort();
-    }
-    const holder = this.stage?.signalHolder;
-    if (holder) {
-      holder.stageAborted = true;
-      holder.stageSignal?.abort();
-    }
+    abortStageHolder(this.views);
+    abortStageHolder(this.stage?.signalHolder);
     this.abortWork(true);
   }
 
@@ -2027,6 +2224,11 @@ export class Engine<Context> {
         (this.errors ??= []).push(deadlineError);
       }
     }
+    this.dropDeadParts();
+    this.stage = undefined;
+    this.fragments = undefined;
+    if (this.claims) this.delivery!.dropClaims(this.claims);
+    this.claims = undefined;
     this.finished = true;
     if (this.abortListener) {
       this.cancellation?.removeEventListener('abort', this.abortListener);
@@ -2224,6 +2426,70 @@ export class Engine<Context> {
     }
   }
 
+  private resolveOverlap(
+    { records, scope, type }: Work,
+    overlap: OverlapSelection,
+    fields: readonly FieldPlan[],
+    stopped: (pollClock?: boolean) => CollectionStop,
+  ): void {
+    const overflow = this.stageOverlap(overlap, type, fields, records);
+    if (overflow) this.inlineOverlap(scope, type, overlap, overflow, stopped);
+  }
+
+  private stageOverlap(
+    overlap: OverlapSelection | undefined,
+    type: ObjectType,
+    fields: readonly FieldPlan[],
+    records: readonly Target[],
+  ): readonly Target[] | undefined {
+    const overflow = overlap && this.deferOverlap(overlap, type, records);
+    let staged = records;
+    if (overflow) {
+      const inline = new Set(overflow);
+      staged = records.filter(record => !inline.has(record));
+    }
+    if (staged.length) for (const field of fields) this.resolveField(field, staged);
+    return overflow;
+  }
+
+  private inlineOverlap(
+    scope: SelectionScope,
+    type: ObjectType,
+    overlap: OverlapSelection,
+    records: readonly Target[],
+    stopped: (pollClock?: boolean) => CollectionStop,
+  ): void {
+    const delivery = this.delivery!;
+    const inlined = new Map<string, { hosts: FragmentHosts; records: Target[] }>();
+    const known: KnownHosts = new Map();
+    for (const record of records) {
+      const hosts = delivery.hostsOf(overlap, this.visibleFragments(record.position), known);
+      const key = Array.from(hosts.values(), host => host?.depth).join();
+      const same = inlined.get(key);
+      if (same) same.records.push(record);
+      else inlined.set(key, { hosts, records: [record] });
+    }
+
+    for (const [key, { hosts, records }] of inlined) {
+      if (this.rootPosition.dead || this.cancellation?.aborted) return;
+
+      let inline: IncrementalSelection;
+      try {
+        inline = delivery.collectInline(scope, type, overlap, hosts, key, stopped);
+      } catch (error) {
+        if (!(error instanceof FragmentArgumentError)) throw error;
+        for (const record of records) {
+          this.failCollection(record.position, error, scope.coordinate);
+        }
+        continue;
+      }
+      if (this.rootPosition.dead || this.cancellation?.aborted) return;
+
+      const overflow = this.stageOverlap(inline.overlap, type, inline.fields, records);
+      if (overflow) this.inlineOverlap(scope, type, overlap, overflow, stopped);
+    }
+  }
+
   private hasLiveRows(work: Work): boolean {
     if (this.rootPosition.dead || this.cancellation?.aborted) return false;
     if (work.batch) {
@@ -2254,19 +2520,23 @@ export class Engine<Context> {
     }
     if (this.delivery?.partition && !this.deadlineMisses) {
       const stopped = (pollClock?: boolean) => this.collectionStopped(pollClock);
-      const { fields, deferred } = this.delivery.collect(
+      const { fields, deferred, overlap } = this.delivery.collect(
         work.scope,
         work.type,
-        !this.basePath,
+        !this.paths.base && !this.paths.origin,
         stopped,
       );
       if (this.rootPosition.dead || this.cancellation?.aborted) return;
-      if (deferred.length === 0 && work.batch) {
+      if (deferred.length === 0 && !overlap && work.batch) {
         const batch = work.batch;
         for (const field of fields) this.resolveBatchField(field, batch);
         return;
       }
       const records = flushWorkBatch(work);
+      if (overlap) {
+        this.resolveOverlap(work, overlap, fields, stopped);
+        return;
+      }
       if (this.stage?.boundaryFailed) {
         for (const field of fields) this.resolveField(field, records);
         return;
@@ -2387,21 +2657,21 @@ export class Engine<Context> {
     }
   }
 
+  private keeps(position: Position): boolean {
+    return (!this.errors && !this.deadlineMisses) || isAlive(position);
+  }
+
   private responsePath(position: Position): ResponsePath {
-    return fullPath(position, this.basePath);
+    return this.paths.of(position);
   }
 
   private boundaryPath(position: Position): ResponsePath {
-    let boundary = position;
-    while (boundary.required && boundary.parent) boundary = boundary.parent;
-    if (this.itemBoundary && boundary.parent === this.rootPosition) {
-      return this.baseBoundary ?? this.responsePath(this.rootPosition);
-    }
-    return (!boundary.parent && this.baseBoundary) || this.responsePath(boundary);
+    return this.paths.boundaryOf(position);
   }
 
   private resolverState(): ResolverState {
     if (this.views) return this.views;
+
     const stageTracked = this.stage !== undefined && this.stage !== this.delivery;
     const views: ResolverState = {
       plan: this.plan,
@@ -2411,13 +2681,15 @@ export class Engine<Context> {
       indexedTypes: this.indexedTypes,
       indexedFields: this.indexedFields,
       variables: this.variables,
-      basePath: this.basePath,
+      basePath: this.paths.base,
       deliverySignal:
         this.delivery?.stageCancellation ??
         (this.asyncLists ? new StreamCancellation() : undefined),
       stageTracked,
       stageSignal: undefined,
     };
+    const { origin } = this.paths;
+    if (origin) Object.defineProperty(views, 'basePath', { get: () => linkedPath(origin) });
     if (stageTracked && this.stage) this.stage.signalHolder = views;
     return (this.views = views);
   }
@@ -2434,7 +2706,6 @@ export class Engine<Context> {
     owned: SignalScope[],
   ): ResolverField {
     const state = this.resolverState();
-    const { basePath } = state;
     let batch: AbortSignal | undefined;
     let perPosition: Map<number, AbortSignal> | undefined;
     return new IndexedResolverView(
@@ -2444,7 +2715,7 @@ export class Engine<Context> {
       (index = 0) => {
         const position = positions[index];
         if (!position) throw new RangeError('Invalid resolver batch index.');
-        return fullPath(position, basePath);
+        return fullPath(position, state.basePath);
       },
       index => {
         if (index === -1) {
@@ -2453,7 +2724,6 @@ export class Engine<Context> {
             batch = signalFor(positions, owned, state, undefined, true);
             if (owned.length > prevLen) {
               const scope = owned[prevLen];
-              scope.basePath = basePath;
               scope.owner = state;
               for (let i = 0; i < positions.length; i++) {
                 if ((positions[i].flags & PositionFlag.CursorMask) >= PositionFlag.CursorOpen) {
@@ -3829,7 +4099,10 @@ export class Engine<Context> {
     try {
       if (this.completeSpecial(type, position, value, field, args, fieldValue, synchronous)) return;
       if (value == null) {
-        if (position.required || (this.itemBoundary && position.parent === this.rootPosition)) {
+        if (
+          position.required ||
+          (this.paths.itemBoundary && position.parent === this.rootPosition)
+        ) {
           this.failNull(position, field);
         } else {
           write(position, null);
@@ -5189,12 +5462,18 @@ export class Engine<Context> {
     if (
       !this.deadlineMisses &&
       this.delivery &&
-      this.baseBoundary &&
-      this.stage &&
-      (nullable === this.rootPosition ||
-        (this.itemPositions !== undefined && nullable.parent === this.rootPosition))
+      (this.paths.boundary || this.paths.origin) &&
+      this.stage
     ) {
-      this.delivery.onBoundaryFailed(this.baseBoundary, this.stage);
+      if (nullable === this.rootPosition) {
+        this.delivery.onBoundaryFailed(this.boundaryPath(nullable), this.stage);
+      } else if (
+        this.paths.boundary &&
+        this.itemPositions &&
+        nullable.parent === this.rootPosition
+      ) {
+        this.delivery.onItemsFailed(this.paths.boundary, this.stage);
+      }
     }
     if (suffixes) {
       for (let i = 0; i < suffixes.length; i++) this.cancelDeadWork(suffixes[i]);
@@ -5241,6 +5520,7 @@ export class Engine<Context> {
   }
 
   private cancelDeadWork(boundary: Position): void {
+    if (this.claims) this.delivery!.nullClaims(this.claims, boundary);
     this.views?.signals?.cancelUnder(boundary);
     if (boundary.parent) this.delivery?.discardSources(boundary);
     else this.delivery?.discardDeadSources();

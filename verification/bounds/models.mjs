@@ -75,15 +75,15 @@ export const models = {
     load: () => specification('execution', 'IncrementalLifecycle'),
     choices: incrementalLifecycleChoices,
     translate: incrementalLifecyclePlan,
-    minPaths: 294,
-    minEdges: 82,
+    minPaths: 330,
+    minEdges: 80,
   },
   IncrementalPublish: {
     load: () => specification('execution', 'IncrementalPublish'),
     choices: incrementalPublishChoices,
     translate: incrementalPublishPlan,
-    minPaths: 69,
-    minEdges: 129,
+    minPaths: 452,
+    minEdges: 534,
   },
   EngineWaveBatch: {
     load: () => specification('execution', 'EngineWaveBatch'),
@@ -483,93 +483,55 @@ function deadlinePlan(path) {
 }
 
 function incrementalLifecycleChoices({ value, out }) {
+  const only = (...actions) => out.filter(edge => actions.includes(edge.action));
   if (value.wireDone) return [];
-  if (value.initialState === 'running') {
-    return out.filter(
-      e =>
-        e.action === 'InitialEmit' ||
-        (!value.streamFirst && e.action === 'TripFieldErrorLimitPreInitial'),
-    );
-  }
-  if (!value.started) {
-    return out.filter(e => e.action === 'Request' || (!value.streamFirst && e.action === 'Return'));
-  }
-  if (value.fieldErrorLimit) return out.filter(e => e.action === 'CompleteLimit');
-  if (value.deadline) return out.filter(e => e.action === 'CompleteTimedOut');
-  if (value.deferState === 'queued') return out.filter(e => e.action === 'StartDeferA');
-  if (value.otherState === 'queued') return out.filter(e => e.action === 'StartOther');
-  if (value.streamState === 'queued' && value.streamFirst)
-    return out.filter(e => e.action === 'StartStream');
+  if (value.initialState === 'running') return only('InitialEmit', 'TripFieldErrorLimitPreInitial');
+  if (!value.started) return only('Request', 'Return');
+  if (value.fieldErrorLimit) return only('CompleteFieldErrorLimit');
+  if (value.deadline) return only('CompleteTimedOut');
+  if (value.deferState === 'queued') return only('StartDeferA');
+  if (value.otherState === 'queued') return only('StartOther');
+  if (value.streamState === 'queued') return only('StartStream');
   if (value.deferState === 'running') {
-    return out.filter(
-      e =>
-        e.action === 'SettleDeferA("ok")' ||
-        e.action === 'SettleDeferA("fail")' ||
-        (value.streamFirst && e.action === 'SettleDeferA("timeout")') ||
-        (!value.streamFirst && e.action === 'TripFieldErrorLimitPostInitial'),
+    return only(
+      'SettleDeferA("ok")',
+      'SettleDeferA("fail")',
+      'SettleDeferA("timeout")',
+      'TripFieldErrorLimitPostInitial',
     );
   }
-  if (value.streamState === 'queued' && !value.streamFirst && value.deferState === 'ok') {
-    return out.filter(e => e.action === 'StartStream');
-  }
-  if (value.streamInFlight) {
-    return out.filter(
-      e =>
-        e.action === 'SettleStream("bufEmptyEnd")' ||
-        (value.deferState === 'ok' &&
-          (e.action === 'SettleStream("bufSourceErr")' ||
-            e.action === 'SettleStream("bufItemWithChild")')) ||
-        (!value.streamFirst && e.action === 'SettleStream("bufFailedBatchWithChild")'),
-    );
-  }
+  if (value.streamInFlight) return out.filter(edge => edge.action.startsWith('SettleStream('));
   if (value.otherState === 'running') {
     if (
       value.flushState === 'idle' &&
       value.deferState === 'ok' &&
       value.streamState === 'bufItemWithChild'
     ) {
-      return out.filter(e => e.action === 'ArmFlushWindow' || e.action === 'DeadlineExpire');
+      return only('ArmFlushWindow', 'DeadlineExpire');
     }
-    if (value.flushState === 'armed') return out.filter(e => e.action === 'FlushFire');
-    return out.filter(e => e.action === 'SettleOther');
+    if (value.flushState === 'armed') return only('FlushFire');
+    return only('SettleOther');
   }
-  if (!value.demand) return out.filter(e => e.action === 'Request');
-  return out.filter(e => e.action === 'Publish');
+  return only(value.demand ? 'Publish' : 'Request');
 }
 
 function incrementalLifecyclePlan(path) {
-  const end = path.at(-1).to.value;
   const actions = path.map(e => e.action);
-  if (actions.includes('TripFieldErrorLimitPreInitial')) {
-    return {
-      kind: 'preLimit',
-      streamFirst: end.streamFirst,
-      deferOutcome: 'none',
-      streamOutcome: null,
-      useFlush: false,
-      deadline: false,
-      returnEarly: false,
-      syncDeferFail: false,
-    };
-  }
-  const deferAction = actions.find(a => a.startsWith('SettleDeferA('));
-  const streamAction = actions.find(a => a.startsWith('SettleStream('));
-  const deferOutcome = deferAction ? /"([a-zA-Z]+)"/.exec(deferAction)[1] : 'none';
-  const streamOutcome = streamAction ? /"([a-zA-Z]+)"/.exec(streamAction)[1] : null;
-  const syncDeferFail =
-    !end.streamFirst &&
-    deferOutcome === 'fail' &&
-    !actions.includes('ArmFlushWindow') &&
-    !actions.includes('DeadlineExpire') &&
-    !actions.includes('TripFieldErrorLimitPostInitial');
+  const outcome = name => {
+    const action = actions.find(a => a.startsWith(name + '('));
+    return action ? /"([a-zA-Z]+)"/.exec(action)[1] : null;
+  };
+  const kind = actions.includes('TripFieldErrorLimitPreInitial')
+    ? 'preLimit'
+    : actions.includes('TripFieldErrorLimitPostInitial')
+      ? 'postLimit'
+      : 'normal';
   return {
-    kind: actions.includes('TripFieldErrorLimitPostInitial') ? 'postLimit' : 'normal',
-    streamFirst: end.streamFirst,
-    deferOutcome,
-    streamOutcome,
-    useFlush: actions.includes('ArmFlushWindow') || syncDeferFail,
-    deadline: actions.includes('DeadlineExpire'),
+    kind,
+    deferOutcome: outcome('SettleDeferA') ?? 'none',
+    streamOutcome: outcome('SettleStream'),
+    useFlush: actions.includes('ArmFlushWindow'),
+    deadline: actions.includes('DeadlineExpire') || outcome('SettleDeferA') === 'timeout',
     returnEarly: actions.includes('Return'),
-    syncDeferFail,
   };
 }

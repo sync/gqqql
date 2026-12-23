@@ -1,16 +1,15 @@
 export default [
   {
-    name: 'unblock a sibling stream when an earlier async defer settles with boundary failure',
-    property: 'NoBlockedStreamStart',
-    find: '  /\\ ~BlockedByDefer\n',
-    replace: '  /\\ ~(~streamFirst /\\ deferState \\in {"queued", "running"})\n',
+    name: 'run item resolvers when an in-flight read resolves after cancellation',
+    property: 'NoCancelledStreamExecution',
+    find: '  /\\ IF aborted \\/ fieldErrorLimit THEN\n       UNCHANGED <<\n         initialState, streamOpened, fieldErrorLimit, stageCancelled,\n         pendingIds, returnedEarly, wirePatchAfterLimit,\n         wireChildAfterLimit, demand, started, aborted, deadline,\n         flushState, fatal, deferState, deferRejected,\n         deferTimedOutWithChild, streamState, streamSettledCleanEnd,\n         streamSettledSourceErr, streamBatchFailed,\n         streamResolversAfterCancel, otherState, cursorOpen, wireDone,\n         wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,\n         wireDeferChildFolded, wireStreamChildFolded\n       >>',
+    replace: '  /\\ IF aborted \\/ fieldErrorLimit THEN\n       /\\ streamResolversAfterCancel\' = (streamResolversAfterCancel \\/ aborted)\n       /\\ UNCHANGED <<\n         initialState, streamOpened, fieldErrorLimit, stageCancelled,\n         pendingIds, returnedEarly, wirePatchAfterLimit,\n         wireChildAfterLimit, demand, started, aborted, deadline,\n         flushState, fatal, deferState, deferRejected,\n         deferTimedOutWithChild, streamState, streamSettledCleanEnd,\n         streamSettledSourceErr, streamBatchFailed,\n         otherState, cursorOpen, wireDone,\n         wireStreamTimedOut, wireStreamCleanEnd, wireStreamSourceErr,\n         wireDeferChildFolded, wireStreamChildFolded\n          >>',
   },
   {
-    name: 'run item resolvers when an in-flight read resolves after stream pruning',
-    property: 'NoPrunedStreamExecution',
-    find: '  /\\ IF aborted \\/ fieldErrorLimit \\/ streamState = "pruned" THEN\n       UNCHANGED <<\n         initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,\n         returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,\n         demand, started, aborted, deadline, flushState, fatal, deferState,\n         deferRejected, deferTimedOutWithChild, streamState, streamPruned,\n         streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,\n         streamStartedWhileBlocked, streamResolversAfterPrune, otherState,\n         cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,\n         wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded\n       >>',
-    replace:
-      '  /\\ IF aborted \\/ fieldErrorLimit \\/ streamState = "pruned" THEN\n       /\\ streamResolversAfterPrune\' = (streamResolversAfterPrune \\/ (~aborted /\\ streamState = "pruned"))\n       /\\ UNCHANGED <<\n            initialState, streamOpened, fieldErrorLimit, stageCancelled, pendingIds,\n            returnedEarly, wirePatchAfterLimit, wireChildAfterLimit, streamFirst,\n            demand, started, aborted, deadline, flushState, fatal, deferState,\n            deferRejected, deferTimedOutWithChild, streamState, streamPruned,\n            streamSettledCleanEnd, streamSettledSourceErr, streamBatchInvalidated,\n            streamStartedWhileBlocked, otherState,\n            cursorOpen, wireDone, wireStreamTimedOut, wireStreamCleanEnd,\n            wireStreamSourceErr, wireDeferChildFolded, wireStreamChildFolded\n          >>',
+    name: 'drop a settled stream when the defer beside it fails',
+    property: 'PreservesSettledStream',
+    find: '(publishStream /\\ streamState = "bufEmptyEnd")',
+    replace: '(publishStream /\\ deferState # "fail" /\\ streamState = "bufEmptyEnd")',
   },
   {
     name: 'drop a fatal rejection raised during between-pulls lookahead',
@@ -21,7 +20,7 @@ export default [
   },
   {
     name: 'overwrite an already-completed zero-item stream with a timeout error',
-    property: 'PreservesSettledStreamOnTimeout',
+    property: 'PreservesSettledStream',
     find: '         streamClean == drainStream /\\ streamState = "bufEmptyEnd"\n         streamSrcErr == drainStream /\\ streamState = "bufSourceErr"\n         streamFold == drainStream /\\ streamState = "bufItemWithChild"\n         streamTime == drainStream /\\ streamState \\in {"queued", "reading", "bufItemWithChild"}',
     replace:
       '         streamClean == FALSE\n         streamSrcErr == drainStream /\\ streamState = "bufSourceErr"\n         streamFold == drainStream /\\ streamState = "bufItemWithChild"\n         streamTime == drainStream /\\ streamState \\in {"queued", "reading", "bufEmptyEnd", "bufItemWithChild"}',
@@ -33,8 +32,8 @@ export default [
     replace: '        /\\ wireDeferChildFolded\' = wireDeferChildFolded',
   },
   {
-    name: 'fold staged children of an invalidated stream batch on timeout',
-    property: 'NoFoldAfterStreamInvalidation',
+    name: 'fold staged children of a failed stream batch on timeout',
+    property: 'NoFoldAfterStreamFailure',
     find: '         streamFold == drainStream /\\ streamState = "bufItemWithChild"',
     replace:
       '         streamFold == drainStream /\\ streamState \\in {"bufItemWithChild", "bufFailedBatchWithChild"}',

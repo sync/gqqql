@@ -235,19 +235,24 @@ export function executionStreamProperties({ property }) {
 
   const parentSchema = api.schemaFromSDL('type Query { box: Box } type Box { n:Int! items:[Int] }');
   property({
-    name: 'execution pruned streams',
-    states: ['pending', 'blocked', 'pruned', 'closed'],
-    arbitrary: fc.tuple(fc.integer({ min: 1, max: 6 }), fc.integer({ min: 0, max: 4 })),
+    name: 'execution streams beside a failed defer',
+    states: ['pending', 'streamed', 'failed', 'closed'],
+    arbitrary: fc.tuple(
+      fc.integer({ min: 1, max: 6 }),
+      fc.integer({ min: 0, max: 4 }),
+      fc.boolean(),
+    ),
     examples: [
-      [1, 0],
-      [2, 1],
-      [3, 0],
+      [1, 0, false],
+      [2, 1, true],
+      [3, 0, true],
+      [3, 0, false],
     ],
-    async predicate([width, prefix], observe) {
+    async predicate([width, prefix, failFirst], observe) {
       const gate = deferredPromise();
       const keys = Array.from({ length: width }, (_, i) => 's' + i);
       const pulls = [];
-      const closed = [];
+      let closed = 0;
       let started = 0;
       const items = {
         [Symbol.asyncIterator]() {
@@ -259,8 +264,8 @@ export function executionStreamProperties({ property }) {
               return i <= prefix ? { done: false, value: i } : { done: true };
             },
             async return() {
-              closed.push(id);
-              throw new Error('cleanup failed');
+              closed++;
+              return { done: true, value: undefined };
             },
           };
         },
@@ -295,31 +300,44 @@ export function executionStreamProperties({ property }) {
         );
         const ids = initial.pending.map(entry => entry.id);
         assert.equal(new Set(ids).size, width + 1);
-        const read = output.next();
-        const before = await byNextTurn(read);
-        observe('blocked', { started, pulls: [...pulls] });
-        assert.equal(before, pending);
+
+        if (failFirst) gate.resolve(null);
+        const frames = [];
+        let read = output.next();
+        for (;;) {
+          const step = await byNextTurn(read);
+          if (step === pending) {
+            assert.equal(failFirst, false);
+            observe('streamed', frames);
+            const completed = frames.flatMap(frame => frame.completed ?? []);
+            assert.deepEqual(completed.map(entry => entry.id).toSorted(), ids.slice(1).toSorted());
+            gate.resolve(null);
+            continue;
+          }
+          if (step.done) break;
+          frames.push(step.value);
+          read = output.next();
+        }
         assert.equal(started, 1);
-        assert.deepEqual(pulls, Array(width).fill(prefix));
-        assert.deepEqual(closed, []);
-        gate.resolve(null);
-        const frame = (await byNextTurn(read))?.value;
-        observe('pruned', frame);
-        assert.equal(frame?.hasNext, false);
-        assert.equal(frame.incremental, undefined);
-        assert.equal(frame.pending, undefined);
+        assert.equal(frames.at(-1).hasNext, false);
+        const completed = frames.flatMap(frame => frame.completed ?? []);
+        observe('failed', completed);
         assert.deepEqual(
-          frame.completed?.map(entry => [entry.id, entry.errors?.map(error => error.path)]),
+          completed
+            .map(entry => [entry.id, entry.errors?.map(error => error.path)])
+            .toSorted(([a], [b]) => a - b),
           ids.map((id, i) => [id, i === 0 ? [['box', 'n']] : undefined]),
         );
-        assert.deepEqual({ ...initial.data.box }, published);
-        observe('closed', { pulls, closed });
-        assert.deepEqual(pulls, Array(width).fill(prefix));
         assert.deepEqual(
-          closed.toSorted((a, b) => a - b),
-          keys.map((_, i) => i),
+          frames
+            .flatMap(frame => frame.incremental ?? [])
+            .map(entry => [entry.id, entry.items])
+            .toSorted(([a], [b]) => a - b),
+          ids.slice(1).map(id => [id, [prefix]]),
         );
-        assert.equal((await byNextTurn(output.next()))?.done, true);
+        observe('closed', { pulls });
+        assert.deepEqual(pulls, Array(width).fill(prefix + 2));
+        assert.equal(closed, 0, 'a failed defer must not close a stream beside it');
       } finally {
         gate.resolve(null);
         await closeQuietly(output);

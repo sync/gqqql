@@ -1023,7 +1023,8 @@ native AST provenance.
   [AsyncCursor](../packages/execution/tla/AsyncCursor.tla),
   [BatchSignals](../packages/execution/tla/BatchSignals.tla),
   [IncrementalLifecycle](../packages/execution/tla/IncrementalLifecycle.tla)
-  (including pre- and post-initial `maxFieldErrors` termination) and
+  (including pre- and post-initial `maxFieldErrors` termination),
+  [IncrementalOverlap](../packages/execution/tla/IncrementalOverlap.tla) and
   [SubscriptionOverlap](../packages/execution/tla/subscription-overlap.ts)
   retain subtree, cursor liveness, batch signal, limit termination, ordering
   and accepted-event invariants. Check stream

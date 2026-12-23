@@ -60,7 +60,7 @@ async function drainDelivery(output, limit = 128) {
 }
 
 export function incrementalDeepProperties({ property }) {
-  prunedInFlightStageProperty(property);
+  inFlightStageIsolationProperty(property);
   coldWarmDeferredDeadlineProperty(property);
   fragmentArgumentsLexicalProbingProperty(property);
   timeoutOwnerFoldingProperty(property);
@@ -72,7 +72,7 @@ export function incrementalDeepProperties({ property }) {
 
 // @ref LLP 0010#execution-and-validation-decisions
 // @ref LLP 0018#execution-and-delivery
-function prunedInFlightStageProperty(property) {
+function inFlightStageIsolationProperty(property) {
   const api = createGraphQL({ features: { incrementalDelivery: true } });
   const schema = api.schemaFromSDL(`
     type Query { box: Box sibling: Box }
@@ -91,7 +91,7 @@ function prunedInFlightStageProperty(property) {
     type Item {
       id: Int
       step: Item
-      afterPrune: Int
+      after: Int
       required: Int!
       nested: [Int]
     }
@@ -104,8 +104,8 @@ function prunedInFlightStageProperty(property) {
   });
 
   property({
-    name: 'incremental pruned in-flight stage isolation',
-    states: ['inFlight', 'pruned', 'settledPruned', 'healthySibling'],
+    name: 'incremental in-flight stage isolation',
+    states: ['inFlight', 'contained', 'ownerSettled', 'healthySibling'],
     ...cases,
     draws: 0,
     async predicate({ ownerKind, settlement, flushWindow }, observe) {
@@ -113,7 +113,7 @@ function prunedInFlightStageProperty(property) {
         ownerKind === 'streamArrayPromise'
           ? `{
               box {
-                items @stream(initialCount: 0, label: "S") { id afterPrune required }
+                items @stream(initialCount: 0, label: "S") { id after required }
                 reqSub { ... @defer(label: "F") { fail } }
               }
               sibling { ... @defer(label: "OK") { ok } }
@@ -124,7 +124,7 @@ function prunedInFlightStageProperty(property) {
                   items @stream(initialCount: 0, label: "S") {
                     id
                     nested @stream(initialCount: 0, label: "N")
-                    step { afterPrune required }
+                    step { after required }
                   }
                   reqSub { ... @defer(label: "F") { fail } }
                 }
@@ -134,7 +134,7 @@ function prunedInFlightStageProperty(property) {
                 box {
                   ... @defer(label: "O") {
                     nested @stream(initialCount: 0, label: "N")
-                    slow { afterPrune required }
+                    slow { after required }
                   }
                   ... @defer(label: "F") { fail }
                 }
@@ -150,14 +150,15 @@ function prunedInFlightStageProperty(property) {
 
       let nestedOpens = 0;
       let nestedCloses = 0;
-      let afterPruneCalls = 0;
-      let requiredCalls = 0;
 
       const nestedSource = {
         [Symbol.asyncIterator]() {
           nestedOpens++;
+          let done = false;
           return {
             async next() {
+              if (done) return { done: true, value: undefined };
+              done = true;
               return { done: false, value: 1 };
             },
             async return() {
@@ -194,16 +195,9 @@ function prunedInFlightStageProperty(property) {
               schema,
               document,
               root,
-              maxFieldErrors: 1,
               plainResolvers: {
-                'Item.afterPrune': () => {
-                  afterPruneCalls++;
-                  throw new Error('pruned-afterPrune-boom');
-                },
-                'Item.required': () => {
-                  requiredCalls++;
-                  return null;
-                },
+                'Item.after': () => 2,
+                'Item.required': item => (item.required === null ? null : 3),
               },
             },
             options,
@@ -225,57 +219,85 @@ function prunedInFlightStageProperty(property) {
           const beforeFail = await byNextTurn(nextFramePromise);
           observe('inFlight', { ownerKind, nestedOpens, nestedCloses });
           assert.equal(beforeFail, pending);
-          if (ownerKind !== 'streamArrayPromise') {
-            assert.equal(nestedOpens, 1, 'Nested @stream cursor must open before pruning');
-            assert.equal(nestedCloses, 0, 'Nested @stream cursor stays open while in flight');
-          }
+          assert.equal(nestedOpens, ownerKind === 'streamArrayPromise' ? 0 : 1);
 
           failGate.resolve(null);
-          const prunedStep = await byNextTurn(nextFramePromise);
-          assert.notEqual(prunedStep, pending);
-          assert.equal(prunedStep.done, false);
-          const prunedFrame = prunedStep.value;
-          observe('pruned', { completed: prunedFrame.completed, nestedCloses });
-          assert.equal(prunedFrame.hasNext, true);
-          assert.equal(prunedFrame.pending, undefined);
-          assert.equal(prunedFrame.incremental, undefined);
-
-          const failCompleted = prunedFrame.completed.find(c => c.id === failPending.id);
-          const ownerCompleted = prunedFrame.completed.find(c => c.id === ownerPending.id);
-          assert.ok(failCompleted?.errors?.length === 1);
-          assert.deepEqual(
-            failCompleted.errors[0].path,
-            ownerKind === 'deferOwner' ? ['box', 'fail'] : ['box', 'reqSub', 'fail'],
-          );
-          assert.deepEqual(ownerCompleted, { id: ownerPending.id });
-
-          if (ownerKind !== 'streamArrayPromise') {
-            assert.equal(nestedCloses, 1, 'Nested @stream cursor must close immediately on prune');
-          }
+          const failedStep = await byNextTurn(nextFramePromise);
+          assert.notEqual(failedStep, pending);
+          assert.equal(failedStep.done, false);
+          observe('contained', failedStep.value);
+          const { completed, ...rest } = failedStep.value;
+          assert.deepEqual(rest, { hasNext: true });
+          assert.deepEqual(completed.map(c => [c.id, c.errors?.map(error => error.path)]), [
+            [
+              failPending.id,
+              [ownerKind === 'deferOwner' ? ['box', 'fail'] : ['box', 'reqSub', 'fail']],
+            ],
+          ]);
+          assert.equal(nestedCloses, 0, 'A failed defer must not close a stream beside it');
 
           if (settlement === 'resolveObject') {
             itemGate.resolve({ id: 1 });
           } else if (settlement === 'reject') {
-            itemGate.reject(new Error('late-pruned-reject'));
+            itemGate.reject(new Error('late-reject'));
           } else {
             itemGate.resolve({ id: 1, required: null });
           }
-          await turn();
-          observe('settledPruned', { afterPruneCalls, requiredCalls });
-          assert.equal(afterPruneCalls, 0, 'Pruned resolver must not run after prune');
-          assert.equal(requiredCalls, 0, 'Pruned non-null resolver must not run after prune');
 
-          siblingGate.resolve(42);
-          const healthyStep = await byNextTurn(output.next());
-          assert.notEqual(healthyStep, pending);
-          assert.equal(healthyStep.done, false);
-          observe('healthySibling', healthyStep.value);
-          assert.deepEqual(plain(healthyStep.value), {
-            incremental: [{ id: okPending.id, data: { ok: 42 } }],
-            completed: [{ id: okPending.id }],
-            hasNext: false,
-          });
-          assert.equal((await byNextTurn(output.next())).done, true);
+          const frames = [];
+          let read = output.next();
+          let settled = false;
+          for (;;) {
+            const step = settled ? await read : await deliveredOrIdle(read);
+            if (step === pending) {
+              observe('ownerSettled', frames);
+              settled = true;
+              siblingGate.resolve(42);
+              continue;
+            }
+            if (step.done) break;
+            frames.push(plain(step.value));
+            read = output.next();
+          }
+          const patches = frames.flatMap(frame => frame.incremental ?? []);
+          const completions = frames.flatMap(frame => frame.completed ?? []);
+          const payload = patches.find(patch => patch.id === ownerPending.id);
+          const slowPath = {
+            streamArrayPromise: ['box', 'items', 0],
+            streamItemField: ['box', 'items', 0, 'step'],
+            deferOwner: ['box', 'slow'],
+          }[ownerKind];
+          const slow = settlement === 'resolveObject'
+            ? { ...(ownerKind === 'streamArrayPromise' && { id: 1 }), after: 2, required: 3 }
+            : null;
+          if (ownerKind === 'streamArrayPromise') assert.deepEqual(payload.items, [slow]);
+          else if (ownerKind === 'streamItemField')
+            assert.deepEqual(payload.items, [{ id: 1, nested: [], step: slow }]);
+          else assert.deepEqual(payload.data, { nested: [], slow });
+          assert.deepEqual(
+            payload.errors?.map(error => error.path),
+            settlement === 'resolveObject'
+              ? undefined
+              : [settlement === 'reject' ? slowPath : [...slowPath, 'required']],
+          );
+          assert.deepEqual(
+            completions.find(entry => entry.id === ownerPending.id),
+            { id: ownerPending.id },
+          );
+          if (ownerKind !== 'streamArrayPromise') {
+            const nestedPending = frames
+              .flatMap(frame => frame.pending ?? [])
+              .find(entry => entry.label === 'N');
+            assert.deepEqual(patches.find(patch => patch.id === nestedPending.id).items, [1]);
+          }
+
+          observe('healthySibling', frames.at(-1));
+          assert.deepEqual(
+            patches.find(patch => patch.id === okPending.id),
+            { id: okPending.id, data: { ok: 42 } },
+          );
+          assert.ok(completions.every(entry => !entry.errors));
+          assert.equal(frames.at(-1).hasNext, false);
         } finally {
           failGate.resolve(1);
           itemGate.resolve({ id: 1, required: 1 });
@@ -283,6 +305,15 @@ function prunedInFlightStageProperty(property) {
           if (output && 'return' in output) await closeQuietly(output);
         }
       });
+
+      async function deliveredOrIdle(read) {
+        const step = await byNextTurn(read);
+        if (step !== pending || flushWindow === undefined) return step;
+        return Promise.race([
+          read,
+          new Promise(resolve => setTimeout(resolve, flushWindow * 2, pending)),
+        ]);
+      }
     },
   });
 }
@@ -744,7 +775,7 @@ function fragmentArgumentsLexicalProbingProperty(property) {
           assert.equal(
             cold.seenLiterals.filter(v => v === 'live').length,
             1,
-            'Overlap fallback must not double-coerce Outer custom scalar',
+            'Overlap must not double-coerce Outer custom scalar',
           );
           if (opMode === 'explicitFalse') {
             assert.ok(
@@ -754,7 +785,11 @@ function fragmentArgumentsLexicalProbingProperty(property) {
             assert.equal(cold.seenLiterals.filter(v => v === 'inner').length, 1);
             assert.ok(cold.frames.length > 1, 'Disabled overlap should remain deferred');
           } else if (opMode === 'default') {
-            assert.equal(cold.frames.length, 1, 'Active overlap must inline deferred group');
+            assert.equal(cold.frames.length, 2, 'Active overlap must stay deferred');
+            assert.deepEqual(plain(cold.frames[0].data), { box: { a: 10, tag: 'coerced:live' } });
+            assert.deepEqual(plain(cold.frames[1].incremental.map(patch => patch.data)), [
+              { b: 20, innerTag: 'coerced:inner', deadInnerTag: 'coerced:dead-inner' },
+            ]);
             assert.equal(cold.seenLiterals.filter(v => v === 'inner').length, 1);
             assert.equal(cold.seenLiterals.filter(v => v === 'dead-inner').length, 1);
           }

@@ -106,10 +106,9 @@ leaf coercion, null propagation and deadline checks, including the distinction
 between item completion and publication. Schedule descendants in breadth
 order. Serialize consumer reads. Do not start subsequent stages before the
 consumer requests the first subsequent payload. Once subsequent delivery starts,
-allow sibling deferred stages and independent streams to make progress
-concurrently up to a bounded concurrency cap while holding back any stream
-that sits beneath an unsettled earlier deferred boundary so a deferred parent
-failure still prunes the sibling stream without pulling from it again.
+allow sibling deferred stages and streams to make progress
+concurrently up to a bounded concurrency cap. A stream reads beside unsettled
+and failed deferred fragments, because neither can invalidate it.
 
 Drain contiguous synchronous stream items (such as arrays and synchronous
 iterators) into multi-item `items` patches up to a bounded batch size (64 items
@@ -120,7 +119,7 @@ already known, preserving any valid completed prefix items. Coalesce ready
 entries that settle together into one `SubsequentIncrementalPayload`. Keep
 newly discovered child work staged inside its owning stage until that stage
 publishes, so child IDs are never announced before their parent data or when
-their stage fails or is pruned. Settle synchronous stages without waiting for
+their stage fails. Settle synchronous stages without waiting for
 a later event-loop task.
 
 While the consumer is busy between pulls (such as writing an earlier chunk to
@@ -169,8 +168,8 @@ while keeping deadline-abandoned late reads observed once when discarded.
 
 Detached items receive the coerced arguments captured at the original field.
 Rotate an active stream to the back of the pending queue after publishing a
-non-terminal batch. Inline overlapping groups at that position to preserve
-merged field semantics. Inline nested mutation work to preserve serial root
+non-terminal batch. Split fields that several fragments select as described in
+[overlapping fragments](#overlapping-fragments). Inline nested mutation work to preserve serial root
 completion.
 
 Fixed selection partitions may be reused across requests through
@@ -193,7 +192,8 @@ invoking custom-scalar coercion hooks before a stage starts. Skip a group only w
 it has neither response keys nor nested `@defer` or parameterized fragment work whose
 arguments fail, depend on custom hooks, or remain unresolved for live coercion inside
 its owning stage.
-On the first overlap, collect the full selection inline at that position, reusing
+On the first overlap, partition the full selection at that position by the
+fragments that select each field ([overlapping fragments](#overlapping-fragments)), reusing
 already-coerced non-builtin `@defer` outcomes for the same directive and lexical scope
 so custom scalar hooks run at most once. During resolver selection inspection, treat
 non-builtin `@defer` directives as potentially active without running scalar hooks.
@@ -202,44 +202,47 @@ errors to the overflowing rows without nulling rows that already own pending sta
 Later stages reuse that partition within the delivery.
 
 An error contained within a patch travels with that patch. A failure that
-crosses a published boundary travels on `completed`, closes abandoned
-iterators, and prunes pending work below the failed position. Previously
-emitted data stays intact. Stream patches include the item index in
+crosses a published boundary travels on the `completed` entry of the fragment or
+stream it happened in, and drops the work staged beneath that unit. It never
+reaches another pending ID: siblings at the same boundary keep running and
+deliver their data, streams keep their cursors and published data stays
+intact. Stream patches include the item index in
 `subPath` so clients can place each patch in the announced list.
 
 Finish each response path before announcing its ID. Share the readonly
 path with the pending notice and construct descendant paths separately.
-Keep the scheduler's IDs private. Preserve published paths when an
-ancestor failure prunes sibling work and closes its iterators.
+Keep the scheduler's IDs private.
 Each stage owns its projected data and error containers. Resolver-owned
 opaque scalar values and original causes retain their existing identity.
 
 Each stage drains and detaches its engine before publication. Keep each
 stage’s newly discovered work staged locally in registration order until that
-stage publishes, checking live entries and filtering against any invalidations
-produced in the same coalesced payload before announcing `pending` IDs. Failures
-crossing published paths within a coalesced payload accumulate their invalidated
-boundaries across the batch, skip later invalidated entries in the same batch,
-and scan the remaining active ledger once after the batch loop to prune
-invalidated work, close abandoned iterators, discard any buffered stage work,
-and emit `completed` entries without announcing pruned children.
+stage publishes and check for live entries before announcing `pending` IDs. A
+failed unit discards its own staged work and closes the iterators opened there,
+without announcing any of it. Units in the same coalesced payload settle
+independently, so their order in the batch does not affect the result.
 
 Keep a lone announced defer in a single slot. Its completion releases its
 reservation before child announcements, so a chain of synchronous defers
 can reuse the slot. When a second item, a stream or the general scheduler
 needs the ordered index, transfer the first defer into it before later work.
-Keep the index for the rest of the delivery. Track unsettled
-deferred stages separately from streamed work in queue order so stream-blocking
-checks never scan active streams. This preserves the publication, batching,
+Keep the index for the rest of the delivery. This preserves the publication, batching,
 coalescing, inlining and cancel transitions of
 [the incremental schedule model](../packages/execution/tla/IncrementalSchedule.tla).
 
 When a deadline ends staged delivery, complete announced IDs in ledger order.
-A timed-out non-null field invalidates its nullable boundary. Skip later work
-at or below that path and complete its IDs without another error. Preserve
-the earlier completions, patches and error paths. Index invalidated prefixes
-only during that drain, with separate string and numeric segments and an empty
-path covering the root. Process each path in work proportional to its depth.
+Publish results that settled before expiry. Complete every other ID with its
+own timeout errors, since a timeout stays within its unit like any other
+failure. A nullable field that several IDs still wait for reports its timeout
+once, with the first of them that delivers it. A non-null one fails each of
+them, and each reports it. Fold unannounced children of a settled stage into
+its patch. There a timed-out non-null field nulls its nearest nullable
+position, and staged work at or below that position is skipped. Index those
+positions only during the fold, with separate string and numeric segments, and
+process each path in work proportional to its depth. Do not fold the children
+of a fragment that owns overlap parts: a part can belong to a sibling too.
+Announce them in the terminal payload and complete them there with their own
+timeout errors.
 
 Share `maxFieldErrors` across all stages of an incremental delivery, including
 initial, deferred, streamed-item and stream-source field errors (LLP 0018).
@@ -266,18 +269,24 @@ above.
 
 The [seeded delivery comparison](../bench/differential/__tests__/incremental.test.ts)
 also verifies pending-ID lifetimes, nested groups, coalesced sibling patches,
-multi-item stream patches, terminal errors and pruning, source rejection, and
+multi-item stream patches, terminal errors and their containment, source rejection, and
 return before or during a blocked pull. It checks native and shim frame
 sequences against each other and applies the same authored data, error path
 and completion expectations to the GraphQL.js 17.1 comparison where the
 delivery contracts agree. Native and shim wait for consumer demand before
 starting subsequent work, coalesce ready synchronous and settled concurrent
 work, batch contiguous stream items with explicit starting `subPath` indices,
-and combine final items with `completed`. If a deferred non-null failure
-crosses a shared published parent, gqqql completes an already announced
-sibling stream without pulling from it again. Use the mixed-delivery model
-and its defer and stream checks to verify pruning, batching, coalescing,
+and combine final items with `completed`. Use the mixed-delivery model
+and its defer and stream checks to verify suppressed children, batching, coalescing,
 inlining and preservation of published data.
+
+The [overlap comparison](../bench/differential/__tests__/incremental-overlap.test.ts)
+runs [authored cases](../bench/differential/overlap-cases.ts) and generated
+operations against the native API, the shim and GraphQL.js 17.1. It compares the
+initial payload, the data and errors each fragment ends up with, and the order
+in which fragments can complete. Authored cases compare exact error paths. A
+generated fragment names a field that it selects and that had failed by then,
+since either side may name another of several. It also counts resolver calls per response path.
 
 Serialize concurrent pulls in both response encoders. Emit one frame per
 payload and include the next multipart boundary with the current part.
@@ -295,8 +304,7 @@ boundary invalidation also apply after an asynchronous read.
 Tie pending list reads to their response positions. Close the cursor
 when a nullable ancestor fails, the operation expires or execution is
 cancelled. Transfer ownership to the delivery only when a stream detaches.
-Index detached cursors by nullable ancestor within a stage and prune by
-path between stages. Remove registrations before closing a source.
+Index detached cursors by nullable ancestor within a stage. Remove registrations before closing a source.
 
 Keep the known length of an ordinary array through lazy item adaptation.
 A stream reads array entries on demand, so an entry can reject before
@@ -315,6 +323,121 @@ Close the response encoders’ own iterators with `return()`. Caller-supplied
 async iterables may omit that method. Stream completion and cancellation
 remain separate states even when the wrapper always has a close method.
 
+## Overlapping fragments
+
+A deferred fragment can select a field that its parent or another fragment
+also selects. Follow the incremental delivery draft: deliver each field once,
+as early as any of its selections allows, and keep every other field deferred.
+
+At each position, record which fragments select each response key. A field
+selected outside every fragment belongs to the current stage. A fragment nested
+in another that selects the same field adds nothing, so drop it from the set.
+Group the remaining fields by their exact set of fragments. Each group becomes
+one part, which runs once in its own stage against the object the parent
+already resolved. No resolver runs twice for one response path.
+
+When a named fragment is reached both inside and outside a deferred fragment,
+the outer selection already covers its nested `@defer`. Announce that fragment
+once, provided both spreads pass equal argument values. GraphQL.js 17.1
+announces it for each spread. Compare lists and input objects by content along
+their declared types, and every other value with `Object.is`, so custom scalar
+values stay opaque (LLP 0017). Reached through two unrelated fragments, it is
+announced under each, so that neither parent's failure drops it for the other.
+The surviving one keeps all its fields. GraphQL.js 17.1 leaves out those that
+it selects through a further named fragment.
+
+Merge the selections of a composite field before running it, and remember which
+fragment each of its selection sets came from. The same split then applies to
+its children. A subfield that only one fragment selects waits for that
+fragment, even beneath a shared object. Parts found beneath a shared object
+start after that object settles. A list that a deferred fragment selects too is
+merged the same way, so it ignores its `@stream` and arrives whole.
+
+Each announced fragment owns the parts it selects. It completes when all of
+them have settled, whatever the state of unrelated slow fields. Its `completed`
+entry travels with every one of its parts that no earlier fragment delivered,
+using `subPath` for parts below the fragment's own path. A
+fragment whose parts were all delivered already is never announced, and its
+children take its place. Announce nested fragments once their parent succeeds
+and drop them if it fails.
+
+A non-null failure in a part fails every fragment that selects it, and nothing
+else. A failed fragment completes at once with the errors of the parts that
+failed it. A shared part's other errors travel with the fragment that delivers
+it. Cancel one of its parts
+only when no other live fragment selects it. Report a failed fragment argument
+or directive on the fragment that contains it, and keep that outcome instead of
+coercing again. When a shared part reveals a fragment nested in a failed one,
+return its reservation at once.
+
+A failed stream drops the work staged beneath it. Keep the fragments that split
+an overlap at an item the stream still delivers, because without the split
+their fields would have arrived inside that item. Settle which records survive
+when their stage finishes. Cancelling a cursor afterwards never removes one.
+
+Each running part counts as one stage against the concurrency cap. Once a
+fragment starts, launch its remaining parts, including those found later, as
+any stage frees a slot and without waiting for another pull. Count unsettled
+parts per fragment instead of rescanning them.
+
+Keep the work proportional to the operation however deep the overlap goes.
+Test fragment ancestry through skip links, remember enclosing fragments at each
+position and scope that a lookup passes. Give a part's stage a chain of the keys
+leading to its position, share that chain between parts beneath the same
+positions, and build whole response paths only for what is delivered or read.
+Check whether a position is alive only after its engine has recorded an error or
+a missed deadline.
+
+Records of one batch share a part when they have the same group and the same
+owners, which keeps batch resolvers and loaders batched. A fragment deferred
+around a list has one owner for all its rows. One deferred in each row has an
+owner per row, as without overlap, so its deferred fields run in a batch of
+their own for every row. Within a delivery, reuse one merged scope for equal
+selection sets, variables and owning fragments, so that aliases, list items and
+concrete types batch their children together, and coerce the custom directive
+arguments in such a scope once. Drop a selection set from it that an enclosing
+fragment selects too, and use the ordinary scope once no fragment adds anything.
+Identify a fragment only by its enclosing fragment and its number among the
+fragments found at the position, never by its directive or label. Number those
+that share an object first and skip numbers that the position already refers to.
+Aliases that defer different fragments can still get different numbers, which
+costs them a separate batch.
+
+Reserve a pending ID when a fragment first gets a part, so one that adds nothing
+never takes a place from other work. Return an unannounced fragment's
+reservation once others delivered its parts or their records are gone. Look for
+such records only when a reservation fails, visit only what lies beneath the
+nulled positions, and count what the record needs after that. Reserve all IDs
+that a record needs together. If they exceed `maxPending`, collect the fragments
+that hold none inline at that record, each into its nearest enclosing fragment
+that holds one or else into the parent result, and leave the others alone. Also
+collect a position inline beyond 64 selecting scopes, counting the enclosing
+one, which bounds the partitioning work. An inlined position keeps the merged
+field semantics and announces nothing. Collect it once per request for all
+records with the same enclosing fragments.
+
+Drop a stage's lookups of fragments and nulled positions when the stage ends,
+and a part's records, data, owners and paths once it is published or cancelled.
+A part keeps the paths of the stage that revealed it, never its engine, which
+still holds the errors it reported. The key chain refers to no engine or
+response row either, so a resolver that keeps its path does not keep the
+request. A fragment keeps its undelivered parts only and derives its path from
+one of them. Once it completes, drop its errors, and drop its links to nested
+fragments once they are announced, so an unfinished one does not keep its
+finished siblings. Work that is still open must not keep the records or response
+rows of finished fragments in memory, beyond the response lists on the way to
+its own position. A part's resolver that never settles must not keep any after
+cancellation.
+
+Take this path only after probing finds a shared response key. Operations
+without overlaps keep the single-stage path and their recipes. Leave
+overlapping partitions out of static recipes, since fragment identity belongs
+to a delivery (LLP 0009).
+
+A fragment that contains only nested `@defer` fragments, with no overlap, is
+announced and completed with empty data. GraphQL.js announces the nested fragments
+directly. Both satisfy the draft.
+
 ## Verification and completion
 
 - `pnpm --filter ./verification run models` checks the mixed-delivery model and isolated
@@ -323,9 +446,11 @@ remain separate states even when the wrapper always has a close method.
 - `pnpm --filter ./verification run models Incremental` checks the
   pinned graphql-tla defer and stream properties directly, plus the
   [incremental lifecycle model](../packages/execution/tla/IncrementalLifecycle.tla)
-  for concurrent invalidation, pruned in-flight stream reads, lookahead fatal
+  for contained failures, cancelled in-flight stream reads, lookahead fatal
   propagation, deadline folding, flush-window release and pre-/post-initial
-  execution limit termination. The pinned kit has no
+  execution limit termination, and the
+  [overlap model](../packages/execution/tla/IncrementalOverlap.tla) for fields
+  shared between fragments. The pinned kit has no
   incremental operation protocol.
 - `pnpm --filter ./verification run models StreamBatch` checks
   [bounded stream batch boundaries](../packages/execution/tla/StreamBatch.tla)

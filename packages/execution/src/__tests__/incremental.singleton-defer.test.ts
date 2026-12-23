@@ -38,9 +38,12 @@ it('releases each completed defer reservation before the next stage reserves a c
   ]);
 });
 
-it('keeps a promoted defer ahead of a sibling stream until its boundary settles', async () => {
+it('starts a stream beside a promoted defer and keeps it when the defer fails', async () => {
   const required = deferredPromise<number | null>();
-  const next = vi.fn(() => ({ done: false, value: 1 }));
+  let pulls = 0;
+  const next = vi.fn(() =>
+    pulls++ ? { done: true, value: undefined } : { done: false, value: 1 },
+  );
   const close = vi.fn(() => ({ done: true, value: undefined }));
   const result = await executeIncrementally({
     schema,
@@ -60,15 +63,18 @@ it('keeps a promoted defer ahead of a sibling stream until its boundary settles'
     ],
     completed: [{ id: '0' }],
   });
-  const read = result.next();
-  await Promise.resolve();
+  expect((await result.next()).value).toEqual({
+    incremental: [{ id: '2', subPath: [0], items: [1] }],
+    completed: [{ id: '2' }],
+    hasNext: true,
+  });
   required.resolve(null);
-  expect((await read).value).toMatchObject({
-    completed: [{ id: '1', errors: [{ path: ['required'] }] }, { id: '2' }],
+  expect((await result.next()).value).toMatchObject({
+    completed: [{ id: '1', errors: [{ path: ['required'] }] }],
     hasNext: false,
   });
-  expect(next).not.toHaveBeenCalled();
-  expect(close).toHaveBeenCalledTimes(1);
+  expect(next).toHaveBeenCalledTimes(2);
+  expect(close).not.toHaveBeenCalled();
 });
 
 it('discards the unannounced stream of a cancelled in-flight defer', async () => {
