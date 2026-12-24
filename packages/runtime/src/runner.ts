@@ -53,7 +53,7 @@ import { maskResult } from './masking';
 import { assertParameters, ParameterError } from './parameters';
 import { checkRequestBody, HTTPRequestError, readParameters } from './request';
 import { encodeMultipart, httpStatus, serialize, type GraphQLMediaType } from './response';
-import { prepend, subscriptionEvents } from './stream';
+import { detach, prepend, subscriptionEvents } from './stream';
 import {
   attachTransport,
   legacyContentType,
@@ -910,7 +910,7 @@ export function createRunner<Context = unknown, M = undefined>(
         }
         const initial = await result.next();
         if (initial.done || !initial.value.hasNext || !('data' in initial.value)) {
-          await result.return?.();
+          detach(result);
           return plain(reply, 500, 'Unable to produce a GraphQL response.');
         }
         let payload = initial.value as InitialIncrementalPayload;
@@ -927,11 +927,11 @@ export function createRunner<Context = unknown, M = undefined>(
           try {
             formatted = format(initialResult);
           } catch (cause) {
-            await result.return?.();
+            detach(result);
             throw cause;
           }
           if (!Object.hasOwn(formatted, 'data')) {
-            await result.return?.();
+            detach(result);
             return single(formatted);
           }
           payload = { ...(formatted as ExecutionResult), pending, hasNext };

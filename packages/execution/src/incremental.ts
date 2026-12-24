@@ -1317,6 +1317,7 @@ class IncrementalIterator<Context> implements AsyncIterableIterator<IncrementalP
     this.initial = undefined;
     this.delivery.clearFatalError();
     this.delivery.abort();
+    await this.delivery.settleCleanups();
     return end;
   }
 
@@ -1399,6 +1400,8 @@ export class IncrementalDelivery<Context> implements StageCollector {
   private launching?: Set<OverlapWork<Context>>;
   private activeWork?: Set<FragmentWork<Context> | StreamWork<Context>>;
   private activeSources?: Set<ListCursor>;
+  private cleanups?: Set<Promise<unknown>>;
+  private cleanupFailure?: { readonly cause: unknown };
   private sourcesByBoundary?: Map<SourceScope, Set<ListCursor>>;
   private directivePlans?: WeakMap<Directive, ArgumentCoercionPlan>;
   private streamStop?: () => CollectionStop;
@@ -1816,6 +1819,24 @@ export class IncrementalDelivery<Context> implements StageCollector {
 
   deadlineReason(): unknown {
     return this.deadlineWon && !this.parent?.aborted ? deadlineExceeded : undefined;
+  }
+
+  // @ref LLP 0010#execution-and-validation-decisions
+  readonly onCleanup = (cleanup: Promise<unknown>): void => {
+    const cleanups = (this.cleanups ??= new Set());
+    cleanups.add(cleanup);
+    cleanup.then(
+      () => cleanups.delete(cleanup),
+      cause => {
+        cleanups.delete(cleanup);
+        this.cleanupFailure ??= { cause };
+      },
+    );
+  };
+
+  async settleCleanups(): Promise<void> {
+    while (this.cleanups?.size) await Promise.allSettled(this.cleanups);
+    if (this.cleanupFailure) throw this.cleanupFailure.cause;
   }
 
   release(cursor: ListCursor, cancel = false, boundaryPath?: ResponsePath, markDead = true): void {

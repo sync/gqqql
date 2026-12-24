@@ -171,7 +171,7 @@ async function exercise(seed: number, ending: Ending) {
       assert.equal(Object.hasOwn(result, 'data'), false, label);
       assert.equal(result.errors?.length, 1, label);
       if (ending !== 'invalid-source') assert.equal(result.errors[0].message, sourceFailure.message, label);
-      assert.deepEqual(result.errors[0].path, implementation === 'stock' ? ['feed'] : undefined, label);
+      assert.deepEqual(result.errors[0].path, ['feed'], label);
       assert.equal(opened, ending === 'iterator-throw', label);
       continue;
     }

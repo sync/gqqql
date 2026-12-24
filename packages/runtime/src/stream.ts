@@ -69,6 +69,11 @@ export function streamBody(
   );
 }
 
+// @ref LLP 0018#execution-and-delivery
+export function detach(source: AsyncIterator<unknown>): void {
+  void source.return?.().catch(() => undefined);
+}
+
 export function prepend<T>(initial: T, source?: AsyncIterator<T>): AsyncIterableIterator<T> {
   let first = true;
   let closed = false;
@@ -87,7 +92,7 @@ export function prepend<T>(initial: T, source?: AsyncIterator<T>): AsyncIterable
     async return() {
       if (!closed) {
         closed = true;
-        await source?.return?.();
+        if (source) detach(source);
       }
       return done;
     },
@@ -104,8 +109,9 @@ export function subscriptionEvents(
   let complete = false;
 
   function cleanup() {
-    abort?.();
-    return source.return?.();
+    if (!abort) return source.return?.();
+    abort();
+    detach(source);
   }
 
   return {

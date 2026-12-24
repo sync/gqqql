@@ -752,7 +752,11 @@ non-throwing so each pending operation receives cancellation. Scope ordinary
 event resolver signals to their work. Only incremental deliveries extend
 resolver signal lifetimes across detached stages (LLP 0010).
 
-A source-open failure is a request error without data or a response path.
+A source-open failure is a request error without data. Give it, and a failure
+to coerce the field's arguments, the path of the subscription field. An
+abort settles an opening subscription at once. Close a source that opens later.
+A stream's `return()` settles after the source's cleanup and reports its
+failure, including when an abort closed the source first.
 A rejected pull surfaces the original cause, even if iterator cleanup fails.
 The runner maps that failure to its transport representation (LLP 0016).
 
@@ -801,6 +805,12 @@ Retire abandoned slots without caching or projecting their values.
 Isolate descriptor failures per entry. Skip accessors, inherited entries,
 arbitrary thenables and nesting beyond the active cleanup depth. Resolver code owns promises
 hidden behind those boundaries.
+
+When a discarded result of a list field is an async iterable, open it and call
+its iterator's `return()`, so a cursor that arrives after an abort is
+released. Apply this to promises, batch entries and nested lists that the
+engine had not opened. Cover at most 1024 entries of an array. Leave values of other
+fields and of loaders alone.
 
 On early list exit observe the item already pulled. Scan stored array
 entries from the start because a custom iterator may yield in any order.

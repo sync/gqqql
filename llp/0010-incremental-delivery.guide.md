@@ -292,7 +292,11 @@ Serialize concurrent pulls in both response encoders. Emit one frame per
 payload and include the next multipart boundary with the current part.
 Return must wake a blocked read and close its input.
 
-Cleanup failures cannot replace the originating field error. The framing
+The native stream's `return()` waits for the cleanup of every list source it
+closed and then reports the first failure, also after an abort. It does not wait
+for a source that has yet to open. Cleanup failures cannot replace the
+originating field error. The runner and the end of an encoded response do not wait
+for cleanup (LLP 0018). The framing
 iterator keeps one active input read.
 
 Check list nullability before opening a cursor.
