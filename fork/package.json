@@ -1,0 +1,133 @@
+{
+  "name": "@dblechoc/gqqql",
+  "version": "0.1.0-fork.1",
+  "description": "Fork of gqqql, bundled as one package",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./ast": {
+      "types": "./dist/ast.d.ts",
+      "default": "./dist/ast.js"
+    },
+    "./ast/internal": {
+      "types": "./dist/ast/internal.d.ts",
+      "default": "./dist/ast/internal.js"
+    },
+    "./errors": {
+      "types": "./dist/errors.d.ts",
+      "default": "./dist/errors.js"
+    },
+    "./errors/internal": {
+      "types": "./dist/errors/internal.d.ts",
+      "default": "./dist/errors/internal.js"
+    },
+    "./execution": {
+      "types": "./dist/execution.d.ts",
+      "default": "./dist/execution.js"
+    },
+    "./execution/internal": {
+      "types": "./dist/execution/internal.d.ts",
+      "default": "./dist/execution/internal.js"
+    },
+    "./printer": {
+      "types": "./dist/printer.d.ts",
+      "default": "./dist/printer.js"
+    },
+    "./printer/internal": {
+      "types": "./dist/printer/internal.d.ts",
+      "default": "./dist/printer/internal.js"
+    },
+    "./query-parser": {
+      "types": "./dist/query-parser.d.ts",
+      "default": "./dist/query-parser.js"
+    },
+    "./query-parser/internal": {
+      "types": "./dist/query-parser/internal.d.ts",
+      "default": "./dist/query-parser/internal.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    },
+    "./runtime/runner": {
+      "types": "./dist/runtime/runner.d.ts",
+      "default": "./dist/runtime/runner.js"
+    },
+    "./runtime/node": {
+      "types": "./dist/runtime/node.d.ts",
+      "default": "./dist/runtime/node.js"
+    },
+    "./runtime/response": {
+      "types": "./dist/runtime/response.d.ts",
+      "default": "./dist/runtime/response.js"
+    },
+    "./runtime/websocket": {
+      "types": "./dist/runtime/websocket.d.ts",
+      "default": "./dist/runtime/websocket.js"
+    },
+    "./runtime/fetch": {
+      "types": "./dist/runtime/fetch.d.ts",
+      "default": "./dist/runtime/fetch.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "default": "./dist/schema.js"
+    },
+    "./schema/internal": {
+      "types": "./dist/schema/internal.d.ts",
+      "default": "./dist/schema/internal.js"
+    },
+    "./schema/internal/introspection": {
+      "types": "./dist/schema/internal/introspection.d.ts",
+      "default": "./dist/schema/internal/introspection.js"
+    },
+    "./schema-parser": {
+      "types": "./dist/schema-parser.d.ts",
+      "default": "./dist/schema-parser.js"
+    },
+    "./validation": {
+      "types": "./dist/validation.d.ts",
+      "default": "./dist/validation.js"
+    },
+    "./validation/internal": {
+      "types": "./dist/validation/internal.d.ts",
+      "default": "./dist/validation/internal.js"
+    },
+    "./values": {
+      "types": "./dist/values.d.ts",
+      "default": "./dist/values.js"
+    },
+    "./values/internal": {
+      "types": "./dist/values/internal.d.ts",
+      "default": "./dist/values/internal.js"
+    },
+    "./visitor": {
+      "types": "./dist/visitor.d.ts",
+      "default": "./dist/visitor.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "scripts": {
+    "prepublishOnly": "echo 'Publish the tarball that fork/check.mjs prints.' && exit 1"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sync/gqqql.git",
+    "directory": "fork"
+  },
+  "bugs": {
+    "url": "https://github.com/sync/gqqql/issues"
+  },
+  "homepage": "https://github.com/sync/gqqql/tree/dblechoc/fork#readme",
+  "publishConfig": {
+    "access": "public"
+  }
+}

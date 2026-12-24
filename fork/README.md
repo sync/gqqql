@@ -1,0 +1,80 @@
+# @dblechoc/gqqql
+
+This is a fork of [gqqql](https://github.com/kitten/gqqql), a GraphQL engine for
+TypeScript by [Phil Pluckthun](https://github.com/kitten). It carries changes that
+upstream has not released. Unless you need one of the differences below, use the
+[`@gqqql/*` packages](https://github.com/kitten/gqqql#packages).
+
+Report problems with this package to
+[sync/gqqql](https://github.com/sync/gqqql/issues), not upstream.
+
+## Differences from gqqql 0.1.0
+
+- **Overlapping `@defer`.** A deferred fragment that selects a field its parent
+  or another fragment also selects is still deferred. gqqql 0.1.0 puts the whole
+  selection in the first payload. Each shared field runs once and arrives no later
+  than the first fragment selecting it that succeeds.
+- **Batching of deferred list rows.** `rows { id ... @defer { id price } }` now
+  defers `price`, so its batch resolver or loader runs once per row. gqqql does the
+  same when the fragment leaves out `id`. Defer around the list to keep one call:
+  `rows { id } ... @defer { rows { id price } }`.
+- **Limits.** The overlapping fragments of an object arrive with their parent, as in
+  gqqql 0.1.0, when there are 64 or more of them or when `maxPending` has no room
+  for all of them.
+- **Failed fragments and streams.** One that fails no longer completes its
+  siblings without their data. At a deadline, each unfinished fragment or stream
+  reports its own timeout. A nullable field that several still wait for reports it
+  once.
+- **One package.** Upstream publishes thirteen packages. This one bundles eleven
+  of them, without dependencies. The GraphQL.js shim (`@gqqql/graphql-js`) and the
+  schema builder (`@gqqql/builder`) are left out.
+- **ES modules only.** Node 22.12 and later can load them with `require` too.
+
+## Install
+
+```sh
+npm install --save-exact @dblechoc/gqqql
+```
+
+Replace `@gqqql/` in an import with `@dblechoc/gqqql/`. Everything else, `internal`
+entries included, keeps its upstream path. `internal` entries can change in any release.
+
+```ts
+import { createGraphQL } from '@dblechoc/gqqql/runtime';
+
+const graphql = createGraphQL({ features: { incrementalDelivery: true } });
+const schema = graphql.schemaFromSDL(`
+  type Query { product: Product }
+  type Product { name: String reviews: [String!] }
+`);
+const document = graphql.parse(`{
+  product { name ... @defer { name reviews } }
+}`);
+
+const result = await graphql.executeIncrementally({
+  schema,
+  document,
+  root: { product: { name: 'Pen', reviews: async () => ['Writes well'] } },
+});
+if (Symbol.asyncIterator in result) {
+  for await (const payload of result) console.log(JSON.stringify(payload));
+}
+```
+
+| Entry | Upstream documentation |
+| --- | --- |
+| `/runtime`, `/runtime/fetch`, `/runtime/node`, `/runtime/response`, `/runtime/runner`, `/runtime/websocket` | [runtime](https://github.com/kitten/gqqql/tree/main/packages/runtime#readme) |
+| `/execution` | [execution](https://github.com/kitten/gqqql/tree/main/packages/execution#readme) |
+| `/schema` | [schema](https://github.com/kitten/gqqql/tree/main/packages/schema#readme) |
+| `/validation` | [validation](https://github.com/kitten/gqqql/tree/main/packages/validation#readme) |
+| `/query-parser`, `/schema-parser`, `/printer`, `/visitor` | [query-parser](https://github.com/kitten/gqqql/tree/main/packages/query-parser#readme), [schema-parser](https://github.com/kitten/gqqql/tree/main/packages/schema-parser#readme), [printer](https://github.com/kitten/gqqql/tree/main/packages/printer#readme), [visitor](https://github.com/kitten/gqqql/tree/main/packages/visitor#readme) |
+| `/ast`, `/errors`, `/values` | [ast](https://github.com/kitten/gqqql/tree/main/packages/ast#readme), [errors](https://github.com/kitten/gqqql/tree/main/packages/errors#readme), [values](https://github.com/kitten/gqqql/tree/main/packages/values#readme) |
+
+## Versions
+
+`0.1.0-fork.1` is gqqql 0.1.0 with the changes above. The number after `fork`
+counts releases on the same upstream version.
+
+## License
+
+MIT, copyright Phil Pluckthun. See `LICENSE.md`.

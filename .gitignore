@@ -7,3 +7,6 @@ coverage/
 .turbo/
 /.scratch/bounds/
 /.oracle-gaps-*/
+/fork/dist/
+/fork/LICENSE.md
+/fork/*.tgz
