@@ -329,7 +329,8 @@ integration option. Each call then receives a new argument record whose
 literal lists, input objects and custom scalars are also new. Values that come
 from variables and defaults stay shared, as in GraphQL.js 17.1. Coerce a
 custom scalar literal again, keep other values and leave the copies
-unfrozen. Without the option no copy is made.
+unfrozen. A field that declares no arguments gets a new empty record without
+compiling a copy. Without the option no copy is made.
 Preserve input error extensions when adding `inputPath`.
 Link input error segments during propagation. Materialize the path only
 when a consumer reads it.
