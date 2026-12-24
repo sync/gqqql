@@ -544,6 +544,8 @@ export function compileOwnedArguments(
     if (nullable.kind === Kind.ListType) {
       const items = literal.kind === Kind.List ? literal.items : [literal];
       const owned = items.map(item => compileValue(nullable.type, item));
+      if (!owned.some(Boolean)) return value => (Array.isArray(value) ? value.slice() : value);
+
       return (value, variables) =>
         Array.isArray(value)
           ? value.map((item, index) => owned[index]?.(item, variables) ?? item)
