@@ -15,6 +15,7 @@ export {
   operationCost,
   defaultMethod,
   directResolver,
+  ownedArguments,
   returnedErrors,
   validatedDocument,
   type DirectColumnAccessor,

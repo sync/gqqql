@@ -527,6 +527,75 @@ export function compileArgumentCoercion(
   };
 }
 
+type OwnedValue = (value: unknown, variables: ValueMap) => unknown;
+type OwnedArguments = (values: ValueMap, variables: ValueMap) => ValueMap;
+
+// @ref LLP 0009#field-plans
+export function compileOwnedArguments(
+  schema: Schema,
+  definitions: readonly Definition[],
+  args: readonly Argument[],
+  scalars: InputOptions['scalars'],
+): OwnedArguments {
+  function compileValue(type: TypeRef, literal: Value | undefined): OwnedValue | undefined {
+    if (!literal || literal.kind === Kind.Variable) return;
+
+    const nullable = nullableType(type);
+    if (nullable.kind === Kind.ListType) {
+      const items = literal.kind === Kind.List ? literal.items : [literal];
+      const owned = items.map(item => compileValue(nullable.type, item));
+      return (value, variables) =>
+        Array.isArray(value)
+          ? value.map((item, index) => owned[index]?.(item, variables) ?? item)
+          : value;
+    }
+
+    const named = inputType(schema, nullable);
+    if (named?.kind === Kind.InputObjectType) {
+      const fields = literal.kind === Kind.Object ? literal.fields : [];
+      const copy = compileRecord(named.fields, fields);
+      return (value, variables) => (record(value) ? copy(value, variables) : value);
+    }
+    if (named?.kind !== Kind.ScalarType || isBuiltin(named.name)) return;
+
+    const hooks = scalars?.get(named.name);
+    return (value, variables) => {
+      if (value === null || typeof value !== 'object') return value;
+      const result = scalarInput(
+        named.name,
+        hooks,
+        literal,
+        variables instanceof FragmentScope ? variables.record() : variables,
+      );
+      return result.ok ? result.value : value;
+    };
+  }
+
+  function compileRecord(
+    definitions: readonly Definition[],
+    supplied: readonly { readonly name: string; readonly value: Value }[],
+  ): OwnedArguments {
+    const literals = new Map(supplied.map(({ name, value }) => [name, value]));
+    const slots: [name: string, own: OwnedValue][] = [];
+    for (const { name, type } of definitions) {
+      const own = compileValue(type, literals.get(name));
+      if (own) slots.push([name, own]);
+    }
+    if (!definitions.length) return map;
+
+    return (values, variables) => {
+      const copy = map();
+      for (const name in values) copy[name] = values[name];
+      for (const [name, own] of slots) {
+        if (copy[name] != null) copy[name] = own(copy[name], variables);
+      }
+      return copy;
+    };
+  }
+
+  return compileRecord(definitions, args);
+}
+
 export type ArgumentLayout = number | 'prefix' | 'indexed';
 
 const enum ArgumentStep {
