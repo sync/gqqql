@@ -1136,7 +1136,11 @@ test.each(['input', 'execution'])(
       phase === 'input'
         ? { query: 'subscription($key: Key) { event(key: $key) }', variables: { key: 'bad' } }
         : { query: 'subscription { event }' };
-    const errors = [phase === 'input' ? { ...masked, message: 'Invalid GraphQL input.' } : masked];
+    const errors = [
+      phase === 'input'
+        ? { ...masked, message: 'Invalid GraphQL input.' }
+        : { message: masked.message, path: ['event'], extensions: masked.extensions },
+    ];
     const frames: unknown[] = [];
     const connection = createWebSocketRunner(options)({
       protocol: graphqlTransportWs,

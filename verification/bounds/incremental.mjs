@@ -408,7 +408,9 @@ export function deliveryProperties({ property }) {
         observe('buffered', pulls);
         assert.equal(pulls, Math.min(count + 1, 65));
         if (earlyReturn) {
-          assert.equal((await byNextTurn(output.return())).done, true);
+          if (fault === 'none' && pulls > count) {
+            assert.equal((await byNextTurn(output.return())).done, true);
+          } else await assert.rejects(byNextTurn(output.return()), /^Error: cleanup failed$/);
         } else {
           let offset = 1;
           for (let batch = 0; ; batch++) {

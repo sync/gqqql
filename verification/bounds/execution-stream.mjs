@@ -223,7 +223,9 @@ export function executionStreamProperties({ property }) {
           assert.equal(frame.completed, undefined);
         }
         assert.equal((await byNextTurn(output.next()))?.done, true);
-        assert.equal((await byNextTurn(output.return()))?.done, true);
+        if (stop === 'required' || stop === 'source') {
+          await assert.rejects(byNextTurn(output.return()), /^Error: cleanup failed$/);
+        } else assert.equal((await byNextTurn(output.return()))?.done, true);
         observe('closed', { calls, closed });
         assert.equal(calls, values.length + 1);
         assert.equal(closed, Number(stop === 'required' || stop === 'source'));

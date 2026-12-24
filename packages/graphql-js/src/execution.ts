@@ -1714,6 +1714,7 @@ class MappedStream implements AsyncGenerator<ExecutionResult, void, void> {
   // NOTE(@kitten): An undefined tail means no pull has started. A null tail means the previous pull settled.
   #tail?: Promise<EventStep> | null;
   #pending = 0;
+  #closed = false;
   readonly #source: AsyncIterableIterator<GraphQLResult>;
   readonly #adapter: ExecutionAdapter;
   readonly #signal?: AbortSignal;
@@ -1743,6 +1744,9 @@ class MappedStream implements AsyncGenerator<ExecutionResult, void, void> {
       return value === step.value
         ? (step as IteratorYieldResult<ExecutionResult>)
         : { done: false, value };
+    } catch (cause) {
+      this.#closed = true;
+      throw cause;
     } finally {
       if (!--this.#pending) this.#tail = null;
     }
@@ -1755,11 +1759,16 @@ class MappedStream implements AsyncGenerator<ExecutionResult, void, void> {
 
   async return(): Promise<EventStep> {
     const closed = this.#source.return?.();
-    await (this.#tail === undefined ? closed?.catch(() => undefined) : closed);
+    if (this.#closed || this.#signal?.aborted) void closed?.catch(() => undefined);
+    else {
+      this.#closed = true;
+      await (this.#tail === undefined ? closed?.catch(() => undefined) : closed);
+    }
     return { done: true, value: undefined };
   }
 
   throw(cause: unknown) {
+    this.#closed = true;
     return this.#adapter.throwInto(this.#source, cause);
   }
 
@@ -1892,12 +1901,12 @@ class SubsequentResults implements AsyncGenerator<
   }
 
   async return(): Promise<IteratorResult<SubsequentIncrementalExecutionResult, void>> {
-    await this.#source.return?.();
+    void this.#source.return?.().catch(() => undefined);
     return { done: true, value: undefined };
   }
 
   async throw(cause: unknown): Promise<never> {
-    await this.#source.return?.();
+    void this.#source.return?.().catch(() => undefined);
     throw cause;
   }
 

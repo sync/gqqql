@@ -14,6 +14,25 @@ export function isSourceStream(value: unknown): value is AsyncIterable<unknown> 
   );
 }
 
+export type CleanupListener = (cleanup: Promise<unknown>) => void;
+
+// @ref LLP 0010#execution-and-validation-decisions
+export function closeIterator(
+  iterator: Iterator<unknown> | AsyncIterator<unknown>,
+  onCleanup?: CleanupListener,
+): void {
+  let cleanup: Promise<unknown>;
+  try {
+    const result = iterator.return?.();
+    if (!pending(result)) return;
+    cleanup = Promise.resolve(result);
+  } catch (cause) {
+    cleanup = Promise.reject(cause);
+  }
+  void cleanup.catch(() => undefined);
+  onCleanup?.(cleanup);
+}
+
 export interface AbortSource {
   readonly aborted: boolean;
   readonly reason: unknown;
@@ -114,8 +133,19 @@ export function responseStream(
   let tail: Read | undefined;
   let pulling: Read | undefined;
 
-  async function close(): Promise<typeof done> {
-    if (cancellation.aborted) return done;
+  let closing: Promise<typeof done> | undefined;
+
+  function close(): Promise<typeof done> {
+    if (!closing) {
+      let settle!: (outcome: Promise<typeof done>) => void;
+      // NOTE(@kitten): Closing the source can close this stream again.
+      closing = new Promise(resolve => (settle = resolve));
+      settle(stop());
+    }
+    return closing;
+  }
+
+  async function stop(): Promise<typeof done> {
     signal?.removeEventListener('abort', abort);
     cancellation.abort(signal?.reason);
     while (head) {
@@ -222,7 +252,7 @@ export function responseStream(
     },
     return: close,
     async throw(cause) {
-      await close();
+      await close().catch(() => undefined);
       throw cause;
     },
   };

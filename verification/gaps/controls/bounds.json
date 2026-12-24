@@ -200,8 +200,8 @@
   {
     "id": "runtime-stream-abort",
     "source": "packages/runtime/src/stream.ts",
-    "find": "    abort?.();\n    return source.return?.();",
-    "replace": "    return source.return?.();",
+    "find": "    abort();\n    detach(source);",
+    "replace": "    detach(source);",
     "author": "gqqql verification",
     "intent": "Close the source before aborting the subscription signal",
     "witness": "bounds-reading-field > seed 20604 input 0"

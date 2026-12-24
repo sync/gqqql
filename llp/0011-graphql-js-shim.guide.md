@@ -508,8 +508,10 @@ once a pull has started. Forward a thrown cause to the source’s throw method
 when available. Call return once if throw is absent or yields another value.
 Preserve the caller’s cause across cleanup failures and reject aborted
 pulls with the signal’s reason.
-Retain pathless native setup errors for returned errors as for thrown
-source failures. Event field failures carry their response path.
+Setup failures of the source and event field failures carry their response
+path. Report a cleanup failure once, on the call that closed the stream.
+Return from an incremental stream without waiting for list sources, as
+GraphQL.js 17.1 does.
 
 ### Lexer comment limits
 

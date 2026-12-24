@@ -252,9 +252,7 @@ test.each(['source', 'event', 'resolved'])(
       expect(first.data).toEqual(field === 'source' ? undefined : { alias: null });
       expect(first.errors).toHaveLength(1);
       expect(first.errors![0].message).toBe('denied');
-      expect(first.errors![0].path).toEqual(
-        field === 'source' && library === shim ? undefined : ['alias'],
-      );
+      expect(first.errors![0].path).toEqual(['alias']);
       expect(first.errors![0].originalError).toBe(denied);
       expect(calls).toEqual([]);
     }

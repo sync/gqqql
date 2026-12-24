@@ -145,7 +145,9 @@ export function subscriptionProperties({ api, schema, property }) {
         );
         assert.ok(late.every(read => typeof read?.then === 'function'));
         assert.deepEqual(await byNextTurn(Promise.all(late)), Array(width).fill(done));
-        assert.deepEqual(await byNextTurn(output.return()), done);
+        if (stop === 'failed') {
+          await assert.rejects(byNextTurn(output.return()), /^Error: cleanup failed$/);
+        } else assert.deepEqual(await byNextTurn(output.return()), done);
         observe('cleanup', { pulls, closed });
         assert.equal(closed, Number(stop !== 'exhausted'));
         assert.equal(pulls, count + Number(stop !== 'returned'));

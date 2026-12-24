@@ -83,7 +83,9 @@ import {
 } from './resolvers';
 import type { ExecutionResult, GraphQLResult, IncrementalPayload, RequestError } from './response';
 import {
+  closeIterator,
   isSourceStream,
+  onAbort,
   responseStream,
   type AbortSource,
   type StreamCancellation,
@@ -774,6 +776,28 @@ export function executeIncrementally<Context>(
 /** An async iterator of subscription results or an error from setup. */
 export type SubscriptionResult = AsyncIterableIterator<ExecutionResult> | RequestError;
 
+// @ref LLP 0009#subscription-source-failures
+function untilAborted<Opened extends { readonly source: AsyncIterable<unknown> }>(
+  opening: Promise<RequestError | Opened>,
+  parent: AbortSignal,
+  failure: () => RequestError,
+): Promise<RequestError | Opened> {
+  return new Promise((resolve, reject) => {
+    const signal = AbortSignal.any([parent]);
+    const abort = () => resolve(failure());
+    onAbort(signal, abort);
+    void opening.then(outcome => {
+      signal.removeEventListener('abort', abort);
+      if (signal.aborted && 'source' in outcome) {
+        try {
+          closeIterator(outcome.source[Symbol.asyncIterator]());
+        } catch {}
+      }
+      resolve(outcome);
+    }, reject);
+  });
+}
+
 function prepareSubscription<Context>(
   request: ExecutionRequest<Context>,
   eventSchema: Schema,
@@ -782,6 +806,7 @@ function prepareSubscription<Context>(
   | RequestError
   | {
       source: AsyncIterable<unknown>;
+      path: readonly string[];
       execute: (
         source: unknown,
         cancellation: StreamCancellation,
@@ -790,8 +815,6 @@ function prepareSubscription<Context>(
     }
 > {
   const asyncLists = schemaProfile(eventSchema)?.incrementalDelivery === true;
-  const sourceFailure = (cause: unknown): RequestError =>
-    requestError([{ message: message(cause), cause }]);
   const subscriptionAborted = (): RequestError => ({
     errors: [
       markSafeError(
@@ -854,7 +877,9 @@ function prepareSubscription<Context>(
 
   const args = coercion.arguments(field);
   if (deadline !== undefined && deadlinePassed(deadline)) return { errors: [deadlineError] };
-  if (!args.ok) return requestError([args.error]);
+
+  const path = [field.responseKey];
+  if (!args.ok) return requestError([{ ...args.error, path }]);
 
   const values = (request as ExecutionIntegrationOptions<Context>)[ownedArguments]
     ? compileOwnedArguments(
@@ -874,6 +899,8 @@ function prepareSubscription<Context>(
     () => (signal ??= new AbortController().signal),
     0,
   );
+  const sourceFailure = (cause: unknown): RequestError =>
+    requestError([{ message: message(cause), path, cause }]);
   const finish = (source: unknown) => {
     try {
       if (
@@ -906,6 +933,7 @@ function prepareSubscription<Context>(
       let collected: CollectedFields | undefined;
       return {
         source,
+        path,
         execute: (event: unknown, cancellation: StreamCancellation, deadline?: number) => {
           const eventFields = rootGroup
             ? new Map([[operation.root, rootGroup]])
@@ -949,12 +977,16 @@ function prepareSubscription<Context>(
   };
   try {
     if (signal?.aborted) return subscriptionAborted();
+
     const resolve =
       lookup(request.subscribeResolvers, field.coordinate!) ??
       request.fallbackSubscribeResolver ??
       defaultField;
     const source = resolve(request.root, values, request.context as Context, sourceField);
-    return pending(source) ? Promise.resolve(source).then(finish, sourceFailure) : finish(source);
+    if (!pending(source)) return finish(source);
+
+    const opening = Promise.resolve(source).then(finish, sourceFailure);
+    return request.signal ? untilAborted(opening, request.signal, subscriptionAborted) : opening;
   } catch (cause) {
     return sourceFailure(cause);
   }
@@ -983,7 +1015,7 @@ export function subscribeWithEventSchema<Context>(
       ];
       return responseStream(outcome.source, outcome.execute, request.signal, eventDeadline);
     } catch (cause) {
-      return requestError([{ message: message(cause), cause }]);
+      return requestError([{ message: message(cause), path: outcome.path, cause }]);
     }
   };
   return pending(result) ? Promise.resolve(result).then(finish) : finish(result);

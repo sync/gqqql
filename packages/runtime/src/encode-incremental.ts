@@ -80,6 +80,12 @@ function queuedFrames<Payload extends object>(
     waiting = undefined;
   }
 
+  async function closeInput() {
+    try {
+      await input.return?.();
+    } catch {}
+  }
+
   async function read() {
     if (stopped) return;
 
@@ -90,7 +96,8 @@ function queuedFrames<Payload extends object>(
     try {
       if (last) {
         stopped = true;
-        await input.return?.();
+        // NOTE(@kitten): The response is complete, so cleanup can neither delay nor fail it.
+        void closeInput();
         resolve(done);
         finish();
         return;
