@@ -8,6 +8,7 @@ export {
   builtinArguments,
   type ArgumentLayout,
   compileFieldInputs,
+  compileOwnedArguments,
   compileVariableArguments,
   coerceVariableArguments,
   coerceVariablesDirect as coerceVariables,
