@@ -60,7 +60,6 @@ test('GET decodes URL parameters and selects the named operation (HTTP §4.3)', 
 });
 
 test.each([
-  { variables: { show: null }, includes: false, skip: false },
   { variables: { show: false }, includes: false, skip: false },
   { variables: { show: true }, includes: true, skip: true },
   { variables: {}, includes: true, skip: true },
@@ -100,6 +99,19 @@ test.each([
     expect(greeting).toHaveBeenCalledTimes(1 + (includes ? 3 : 0) + (skip ? 0 : 1));
   },
 );
+
+test('runs nothing when a null reaches a directive condition', async () => {
+  const greeting = vi.fn(() => 'Hello');
+  const { result } = await createRunner({ schema, resolvers: { 'Query.greeting': greeting } }).run({
+    query: 'query ($show: Boolean = true) { greeting hidden: greeting @skip(if: $show) }',
+    variables: { show: null },
+  });
+  expect(result).toEqual({
+    data: null,
+    errors: [{ message: 'Expected a non-null input value.', extensions: { inputPath: ['if'] } }],
+  });
+  expect(greeting).not.toHaveBeenCalled();
+});
 
 test('GET treats empty optional parameters as omitted (HTTP §4.1)', async () => {
   const run = createFetchHandler(createRunner({ schema, root: { greeting: 'Hello' } }));

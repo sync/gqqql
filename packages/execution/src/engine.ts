@@ -1658,7 +1658,11 @@ export class Engine<Context> {
     private stage?: StageCollector,
     origin?: PathLink,
   ) {
-    if (plan.bindings || plan.delivery) {
+    if (
+      plan.bindings ||
+      plan.delivery ||
+      plan.operation.variables.some(({ type }) => type.kind !== Kind.NonNullType)
+    ) {
       const resolve = this.resolveRecord;
       this.resolveRecord = work => this.resolveScopedRecord(work, resolve);
     }
