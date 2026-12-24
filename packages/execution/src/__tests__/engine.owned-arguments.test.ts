@@ -111,6 +111,26 @@ it('gives a field without arguments its own empty record', async () => {
   expect(one).not.toBe(two);
 });
 
+it.each(['plainResolvers', 'resolvers', 'method'] as const)(
+  'keeps the arguments of alternating fields apart through %s',
+  async mode => {
+    const calls = await received(
+      '{ rows { a: take(n: 1, ids: [1]) none b: take(n: 2) c: take(n: 3, ids: [3]) } }',
+      mode,
+    );
+    const given = calls.filter(args => 'n' in args).map(({ n, ids }) => [n, ids]);
+    const row = [
+      [1, [1]],
+      [2, undefined],
+      [3, [3]],
+    ];
+    expect(given).toHaveLength(6);
+    expect(given).toEqual(expect.arrayContaining(row));
+    expect(new Set(calls).size).toBe(calls.length);
+    for (const args of calls) expect(Object.getPrototypeOf(args)).toBe(null);
+  },
+);
+
 it('keeps a later row and wave clear of a change to a list', async () => {
   const seen: unknown[] = [];
   const shift = (_source: unknown, args: Args) => {

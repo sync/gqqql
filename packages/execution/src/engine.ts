@@ -23,6 +23,7 @@ import { type ScalarHooks, EMPTY_VALUES, type CoercionResult } from '@gqqql/valu
 import {
   builtinPropertyResultCoercers,
   compileOwnedArguments,
+  createValueMap,
   directScalarResult,
   type EnumMappings,
 } from '@gqqql/values/internal';
@@ -1632,6 +1633,8 @@ export class Engine<Context> {
   private currentCursors: ListCursor[] | undefined;
   private readonly ownsArguments: boolean;
   private owned: Map<FieldPlan, ReturnType<typeof compileOwnedArguments>> | undefined;
+  private ownedField: FieldPlan | undefined;
+  private ownedCopy: ReturnType<typeof compileOwnedArguments> | undefined;
   private pendingIndex: PendingIndex | undefined;
   private scannedPending = false;
   private abortListener?: () => void;
@@ -3224,18 +3227,24 @@ export class Engine<Context> {
   private argumentsFor(field: FieldPlan, args: Arguments): Arguments {
     if (!this.ownsArguments) return args;
 
-    const owned = (this.owned ??= new Map());
-    let own = owned.get(field);
-    if (!own) {
-      own = compileOwnedArguments(
-        this.plan.schema,
-        field.definition.arguments,
-        field.node.arguments,
-        (this.options as ExecutionIntegrationOptions<Context>).scalars,
-      );
-      owned.set(field, own);
+    const { definition, node } = field;
+    if (!definition.arguments.length) return createValueMap();
+    if (this.ownedField !== field) {
+      const compiled = (this.owned ??= new Map());
+      let copy = compiled.get(field);
+      if (!copy) {
+        copy = compileOwnedArguments(
+          this.plan.schema,
+          definition.arguments,
+          node.arguments,
+          (this.options as ExecutionIntegrationOptions<Context>).scalars,
+        );
+        compiled.set(field, copy);
+      }
+      this.ownedField = field;
+      this.ownedCopy = copy;
     }
-    return own(args, scopedVariables(this.plan, field, this.variables));
+    return this.ownedCopy!(args, scopedVariables(this.plan, field, this.variables));
   }
 
   private resolverFieldAt(plan: FieldPlan, args: Arguments, position: Position): ResolverField {
