@@ -91,6 +91,8 @@ if (Symbol.asyncIterator in result) {
 
 The number after `fork` counts releases on the same upstream version.
 
+- `0.1.0-fork.3` fails on a null condition also when a resolver has read the selection
+  first, and makes `ownedArguments` cheaper.
 - `0.1.0-fork.2` adds everything from null conditions to rule errors above.
 - `0.1.0-fork.1` was the first release.
 

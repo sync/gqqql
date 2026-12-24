@@ -1,6 +1,6 @@
 {
   "name": "@dblechoc/gqqql",
-  "version": "0.1.0-fork.2",
+  "version": "0.1.0-fork.3",
   "description": "Fork of gqqql, bundled as one package",
   "license": "MIT",
   "type": "module",
