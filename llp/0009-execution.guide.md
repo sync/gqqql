@@ -304,6 +304,12 @@ the binding. Use ordinary slots for null or absent variable bindings,
 defaults, enum mappings and nested lists. Coerce prepared scalar list
 items in one pass into a fresh list. Preserve nullability, missing
 variable semantics and the failing item index.
+Treat a null for the condition of `@skip` or `@include` as an argument
+coercion failure (Spec §5.8.5 note). Like an invalid `@defer` condition, it
+fails the selection set that holds it before any of its fields run. Read
+`@skip` first and ignore the condition of `@include` on an excluded selection. Lookahead
+never throws and reports such a selection as absent. `CollectFields` alone would run a
+field whose `@skip` condition is null.
 Resolve fragment variables in their lexical scope (LLP 0017). Materialize
 the visible null-prototype record only for a custom scalar literal hook.
 Reuse that record within the binding.
