@@ -335,13 +335,15 @@ function allows(
   budget?: SelectionIndex,
 ): boolean {
   const allowed = condition(directives, variables, budget);
-  if (allowed === null && !budget) {
-    throw new FragmentArgumentError({
-      message: 'Expected a non-null input value.',
-      extensions: { inputPath: ['if'] },
-    });
+  if (allowed !== null) return allowed;
+  if (budget) {
+    budget.failed = true;
+    return false;
   }
-  return allowed === true;
+  throw new FragmentArgumentError({
+    message: 'Expected a non-null input value.',
+    extensions: { inputPath: ['if'] },
+  });
 }
 
 export type CollectionStop = 'abort' | 'timeout' | undefined;
@@ -534,7 +536,10 @@ function coerceDefer(
     custom && stopped ? guardedInputs(inputs, stopped) : inputs,
   ).coerce(variables);
   if (custom && stopped?.()) return undefined;
-  if (!result.ok && inspection) return { active: true, label: undefined };
+  if (!result.ok && inspection) {
+    inspection.failed = true;
+    return { active: true, label: undefined };
+  }
 
   const outcome = result.ok
     ? {
@@ -671,7 +676,10 @@ export function collectFields(
   stopped?: (pollClock?: boolean) => CollectionStop,
 ): readonly FieldPlan[] {
   let immediate = inspection?.fields.partition && !scope.sharing ? scope : undefined;
-  inspection?.charge(scope.sets.length);
+  if (inspection) {
+    inspection.failed = false;
+    inspection.charge(scope.sets.length);
+  }
   if (scope instanceof RecipeScope) {
     if (!incremental && !requireKnownFields) {
       inspection?.charge(scope.groups.length);
@@ -902,7 +910,7 @@ export function collectFields(
       fields[slot] = mergeFields(operation, group, incremental || !!immediate);
     }
   }
-  if (immediate && !stoppedReason) {
+  if (immediate && !stoppedReason && !inspection!.failed) {
     inspection!.fields.storePartition(immediate, type, { fields, deferred: [] });
   }
   return fields;
