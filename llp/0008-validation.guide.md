@@ -359,7 +359,7 @@ readings separately from its graded verdicts.
 | `FieldSelectionMerging-valid-11` | Compare the string literal values, so quoted and block strings with identical values merge. |
 | `FieldSelectionMerging-107` through `-110` | Compare literal kinds and values before coercion. An omitted argument differs from an explicit value. List structure and numeric kind are significant. |
 | `FragmentSpreadIsPossible-19` through `-23`, and `-36` | Apply the formal possible-object intersection. An interface with no concrete implementations cannot overlap another condition or its own scope. |
-| `AllVariableUsagesAreAllowed-valid-30` and `-64` | Apply the formal non-null position algorithm. A nullable variable with a non-null default may appear in the OneOf field position. |
+| `AllVariableUsagesAreAllowed-valid-30` and `-64` | Require a non-null variable in a OneOf field position, with or without a default. The rule's text says such variables “must be non-nullable”. The formal algorithm would accept a non-null default, but a request can still supply null. GraphQL.js 17.1 agrees with the text. |
 
 ## Published example readings
 

@@ -14,6 +14,7 @@ import {
   type Value,
   type VariableDefinition,
 } from '@gqqql/ast';
+import type { ErrorRecord } from '@gqqql/errors';
 import {
   createSchemaPointer,
   inputType,
@@ -88,7 +89,7 @@ export interface RuleContext {
   readonly incrementalLabelLimit?: number;
   /** @internal */
   merging?: true | ReturnType<typeof import('./merge').createMerging>;
-  report(message: string, coordinate?: string): void;
+  report(message: string, coordinate?: string, extensions?: ErrorRecord['extensions']): void;
 }
 
 /** Creates a visitor for one validation check. */

@@ -450,6 +450,45 @@ it('reports operation variable uses before uses in its shared fragment', () => {
   }
 });
 
+// @ref LLP 0008#unspecified-readings
+it('requires a non-null variable for a OneOf field, with or without a default', () => {
+  const oneOf = schemaFromSDL(
+    parseSchema(`
+      input Choice @oneOf { y: Int z: Int }
+      type Query { pick(choice: Choice, choices: [Choice]): Int }
+    `),
+  );
+  const issue = {
+    message: 'Variable $v is not compatible with its input position.',
+    coordinate: 'Choice.y',
+  };
+  for (const [type, selection, expected] of [
+    ['Int', 'pick(choice: { y: $v })', [issue]],
+    ['Int = 2', 'pick(choice: { y: $v })', [issue]],
+    ['Int = 2', 'pick(choices: [{ y: $v }])', [issue]],
+    ['Int!', 'pick(choice: { y: $v })', []],
+    ['Int! = 2', 'pick(choice: { y: $v })', []],
+    ['Choice', 'pick(choice: $v)', []],
+  ] as const) {
+    expect(validate(oneOf, parse(`query Q($v: ${type}) { ${selection} }`))).toEqual(expected);
+  }
+});
+
+it('keeps the extensions a rule reports', () => {
+  const extensions = { code: 'REFUSED' };
+  const refuse: ValidationRule = context => {
+    context.report('plain');
+    context.report('coded', undefined, extensions);
+    context.report('located', 'Query.value', extensions);
+    return {};
+  };
+  expect(validate(schema, parse('{ value }'), { rules: [refuse] })).toEqual([
+    { message: 'plain' },
+    { message: 'coded', extensions },
+    { message: 'located', coordinate: 'Query.value', extensions },
+  ]);
+});
+
 it('keeps strict and singleton variable rules opt-in', () => {
   const withDefault = parse('query Q($v: Int = 1) { value(arg: $v) }');
   const list = parse('query Q($v: Int) { items(list: $v) }');
