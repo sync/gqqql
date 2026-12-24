@@ -308,7 +308,8 @@ Treat a null for the condition of `@skip` or `@include` as an argument
 coercion failure (Spec §5.8.5 note). Like an invalid `@defer` condition, it
 fails the selection set that holds it before any of its fields run. Read
 `@skip` first and ignore the condition of `@include` on an excluded selection. Lookahead
-never throws and reports such a selection as absent. `CollectFields` alone would run a
+never throws and reports such a selection as absent. It keeps that result out of
+the caches it shares with execution, which must still fail. `CollectFields` alone would run a
 field whose `@skip` condition is null.
 Resolve fragment variables in their lexical scope (LLP 0017). Materialize
 the visible null-prototype record only for a custom scalar literal hook.

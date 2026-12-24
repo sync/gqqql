@@ -172,7 +172,7 @@ export function cachedFields(
         undefined,
         trackStop,
       );
-      if (!halted) {
+      if (!halted && !inspection?.failed) {
         types[index] = type;
         stored[index] = fields;
       }
@@ -196,7 +196,7 @@ export function cachedFields(
       undefined,
       trackStop,
     );
-    if (!halted) groups.set(scope, { type, fields, others: undefined });
+    if (!halted && !inspection?.failed) groups.set(scope, { type, fields, others: undefined });
     return fields;
   }
   if (concrete.type === type) return concrete.fields;
@@ -218,13 +218,15 @@ export function cachedFields(
       undefined,
       trackStop,
     );
-    if (!halted) others.set(type, fields);
+    if (!halted && !inspection?.failed) others.set(type, fields);
   }
   return fields;
 }
 
 export class SelectionIndex {
   readonly fields: RequestFields;
+  // @ref LLP 0009#field-plans
+  failed = false;
   private readonly views = new WeakMap<FieldPlan, View>();
 
   constructor(

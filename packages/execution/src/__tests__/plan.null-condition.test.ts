@@ -3,7 +3,14 @@ import { buildTestSchema } from '../../../../verification/helpers/schema';
 import { parse } from '@gqqql/query-parser';
 import { withIncrementalDirectives } from '@gqqql/schema/internal';
 import { expect, it, vi } from 'vitest';
-import { execute, executeIncrementally, type IncrementalPayload } from '../index';
+import {
+  execute,
+  executeIncrementally,
+  getSelection,
+  type FieldResolver,
+  type IncrementalPayload,
+  type ResolverField,
+} from '../index';
 
 const schema = withIncrementalDirectives(
   buildTestSchema(`
@@ -93,4 +100,112 @@ it('fails only the deferred fragment that holds a null condition', async () => {
       hasNext: false,
     },
   ]);
+});
+
+const readers: Record<string, (field: ResolverField) => unknown> = {
+  names: field => getSelection(field).names(),
+  has: field => getSelection(field).has('y'),
+  'nested has': field => getSelection(field).has('box', 'y'),
+  'nested at': field => getSelection(field).at('box', 'box').names(),
+  iteration: field => [...getSelection(field)].map(([, child]) => child.names()),
+  forType: field => getSelection(field).forType('Box').names(),
+};
+
+// @ref LLP 0009#resolver-selections
+it.each(Object.keys(readers))(
+  'keeps a null condition an error after a read with %s',
+  async name => {
+    for (const [selection, data, path] of [
+      ['box { x y @include(if: $c) }', { box: null }, ['box']],
+      ['box { x y @skip(if: $c) }', { box: null }, ['box']],
+      ['box { x ... @include(if: $c) { y } }', { box: null }, ['box']],
+      ['box { x box { x y @skip(if: $c) } }', { box: { x: 1, box: null } }, ['box', 'box']],
+      [
+        'box { x box { box { y ...F @skip(if: $c) } } } } fragment F on Box { x',
+        { box: { x: 1, box: { box: null } } },
+        ['box', 'box', 'box'],
+      ],
+    ] as const) {
+      const request = {
+        schema,
+        document: parse(`query ($c: Boolean = true) { ${selection} }`),
+        variables: { c: null },
+        root,
+      };
+      const expected = { data, errors: [failed(...path)] };
+      const read = vi.fn(readers[name]);
+      const resolve = async (
+        parent: unknown,
+        _args: object,
+        _context: unknown,
+        field: ResolverField,
+      ) => {
+        read(field);
+        await null;
+        read(field);
+        return (parent as typeof box).box;
+      };
+      const resolvers = { 'Query.box': resolve, 'Box.box': resolve };
+      for (let run = 0; run < 4; run++) {
+        expect(await execute({ ...request, resolvers })).toEqual(expected);
+        expect(await executeIncrementally({ ...request, resolvers })).toEqual(expected);
+        expect(await execute({ ...request, variables: {}, resolvers })).not.toHaveProperty(
+          'errors',
+        );
+      }
+      expect(read).toHaveBeenCalled();
+    }
+  },
+);
+
+it('fails a deferred selection that a resolver read before', async () => {
+  const names: (readonly string[])[] = [];
+  const result = await executeIncrementally({
+    schema,
+    document: parse('query ($c: Boolean = true) { a ... @defer { box { x y @skip(if: $c) } } }'),
+    variables: { c: null },
+    root,
+    resolvers: {
+      'Query.box': (_parent, _args, _context, field) => {
+        names.push(getSelection(field).names());
+        return box;
+      },
+    },
+  });
+  if (!('next' in result)) throw new Error('Expected incremental delivery');
+  await result.next();
+  expect((await result.next()).value).toEqual({
+    incremental: [{ id: '0', data: { box: null }, errors: [failed('box')] }],
+    completed: [{ id: '0' }],
+    hasNext: false,
+  });
+  expect(names).toEqual([['x']]);
+});
+
+it.each([
+  '{ a box { x ... @defer(if: $c) { y } } }',
+  '{ a box { x box { y ... @defer(if: $c) { x } } } }',
+  '{ a box { x ... @defer { y box { x y @include(if: $c) } } } }',
+  '{ a rows { x ... @defer { y @skip(if: $c) } } }',
+])('delivers the same payloads after a resolver read of %s', async selection => {
+  const deliver = async (read: boolean) => {
+    const resolve: FieldResolver = (parent, _args, _context, field) => {
+      if (read) [...getSelection(field).at('box')].concat([...getSelection(field)]);
+      return (parent as Record<string, unknown>)[field.name];
+    };
+    const result = await executeIncrementally({
+      schema,
+      document: parse('query ($c: Boolean = true) ' + selection),
+      variables: { c: null },
+      root,
+      resolvers: { 'Query.box': resolve, 'Query.rows': resolve, 'Box.box': resolve },
+    });
+    const values: unknown[] = [];
+    if ('next' in result) for await (const value of result) values.push(value);
+    else values.push(result);
+    return values;
+  };
+  const expected = await deliver(false);
+  expect(JSON.stringify(expected)).toContain('non-null input value');
+  expect(await deliver(true)).toEqual(expected);
 });
