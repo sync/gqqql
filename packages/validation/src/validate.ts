@@ -394,8 +394,12 @@ export function validate(
     const { context, enter, leave, operations, admission } = createContext(
       schema,
       document,
-      (message, coordinate) => {
-        report(coordinate === undefined ? { message } : { message, coordinate });
+      (message, coordinate, extensions) => {
+        report({
+          message,
+          ...(coordinate === undefined ? null : { coordinate }),
+          ...(extensions === undefined ? null : { extensions }),
+        });
       },
       fragmentArguments,
       standard,
