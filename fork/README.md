@@ -25,6 +25,23 @@ Report problems with this package to
   siblings without their data. At a deadline, each unfinished fragment or stream
   reports its own timeout. A nullable field that several still wait for reports it
   once.
+- **Null conditions.** A variable that supplies null for the `if` of `@skip` or
+  `@include` fails the selection set that holds it. In gqqql 0.1.0 a null counts as
+  false.
+- **OneOf variables.** Validation refuses a nullable variable in a `@oneOf` field,
+  also when it has a default.
+- **Own arguments.** Rows of a list share one arguments object, as in gqqql 0.1.0.
+  Set `[ownedArguments]: true` on a request, with the symbol from
+  `/execution/internal`, to give each resolver call its own. Values that come from
+  variables and defaults stay shared, as in GraphQL.js.
+- **Cleanup.** A list source that opens after an abort is closed. The `return()` of an
+  incremental or subscription stream waits until its open sources have closed, and
+  rejects with the first cleanup failure. Loader values that arrive late are not
+  closed.
+- **Opening subscriptions.** `subscribe()` settles when its signal aborts, even if the
+  source is still opening. Errors from opening one have the field's `path`.
+- **Rule errors.** The `report()` of a validation rule takes `extensions` as its
+  third argument.
 - **One package.** Upstream publishes thirteen packages. This one bundles eleven
   of them, without dependencies. The GraphQL.js shim (`@gqqql/graphql-js`) and the
   schema builder (`@gqqql/builder`) are left out.
@@ -72,8 +89,10 @@ if (Symbol.asyncIterator in result) {
 
 ## Versions
 
-`0.1.0-fork.1` is gqqql 0.1.0 with the changes above. The number after `fork`
-counts releases on the same upstream version.
+The number after `fork` counts releases on the same upstream version.
+
+- `0.1.0-fork.2` adds everything from null conditions to rule errors above.
+- `0.1.0-fork.1` was the first release.
 
 ## License
 
