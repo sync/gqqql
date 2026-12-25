@@ -5,6 +5,7 @@ import {
   preparedVariables,
   subscriptionEventDeadline,
   returnedErrors,
+  sourceCleanup,
   validatedDocument,
   type ExecutionIntegrationOptions,
 } from './integration';
@@ -82,7 +83,7 @@ import {
   type ResolverRegistry,
 } from './resolvers';
 import type { ExecutionResult, GraphQLResult, IncrementalPayload, RequestError } from './response';
-import { closeIterator, isSourceStream, onAbort, responseStream, type AbortSource } from './stream';
+import { isSourceStream, onAbort, responseStream, type AbortSource } from './stream';
 import { IndexedResolverView } from './indexed-resolver-view';
 import {
   deadlineError,
@@ -967,10 +968,20 @@ function eventExecutor<Context>(
   };
 }
 
-function discardLateSource(outcome: { source: AsyncIterable<unknown> } | RequestError): void {
+async function closeSource(source: AsyncIterable<unknown>): Promise<void> {
+  await source[Symbol.asyncIterator]().return?.();
+}
+
+// @ref LLP 0009#subscription-source-failures
+function discardLateSource<Context>(
+  request: ExecutionRequest<Context>,
+  outcome: { source: AsyncIterable<unknown> } | RequestError,
+): void {
   if (!('source' in outcome)) return;
+  const cleanup = closeSource(outcome.source);
+  void cleanup.catch(() => undefined);
   try {
-    closeIterator(outcome.source[Symbol.asyncIterator]());
+    (request as ExecutionIntegrationOptions<Context>)[sourceCleanup]?.(cleanup);
   } catch {}
 }
 
@@ -986,7 +997,7 @@ function openCancellableSource<Context>(
   if (!parent) return result;
   if (!pending(result)) {
     if (!parent.aborted) return result;
-    discardLateSource(result);
+    discardLateSource(request, result);
     return subscriptionAborted(parent);
   }
   const signal = AbortSignal.any([parent]);
@@ -995,7 +1006,7 @@ function openCancellableSource<Context>(
     onAbort(signal, abort);
     void Promise.resolve(result).then(outcome => {
       signal.removeEventListener('abort', abort);
-      if (signal.aborted) discardLateSource(outcome);
+      if (signal.aborted) discardLateSource(request, outcome);
       else resolve(outcome);
     }, reject);
   });

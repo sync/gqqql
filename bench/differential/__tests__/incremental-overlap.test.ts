@@ -204,6 +204,48 @@ test.each(overlapCases)('overlap: $name', async ({ source, initial, stages }) =>
   }
 });
 
+test('overlap: refuses a patch from a fragment that does not select its field', async () => {
+  const { source } = overlapCases.find(({ name }) => name === 'siblings, the first finishing first')!;
+  const { native } = executors(source);
+  let returned = 0;
+  const swapped: Execute = async root => {
+    const { initialResult, subsequentResults } = await native(root);
+    const [f, g] = initialResult.pending!.map(({ id }) => id);
+    const next = async () => {
+      const step = await subsequentResults!.next();
+      if (step.done) return step;
+      const incremental = step.value.incremental?.map(patch => ({
+        ...patch,
+        id: patch.id === f && JSON.stringify(patch.data).includes('slow') ? g : patch.id,
+      }));
+      return { done: false as const, value: { ...step.value, incremental } };
+    };
+    const close = () => {
+      returned++;
+      return subsequentResults!.return!();
+    };
+    return { initialResult, subsequentResults: { next, return: close } };
+  };
+  await assert.rejects(
+    observeOverlap(swapped, overlapRoot(), ['slow', 'late'], selectedFields(source)),
+    /G selects item\.slow/,
+  );
+  assert.equal(returned, 1);
+});
+
+test('overlap: refuses an incremental delivery that starts without more payloads', async () => {
+  const { source } = overlapCases.find(({ name }) => name === 'siblings, the first finishing first')!;
+  const { native } = executors(source);
+  const ending: Execute = async root => {
+    const delivery = await native(root);
+    return { ...delivery, initialResult: { ...delivery.initialResult, hasNext: false } };
+  };
+  await assert.rejects(
+    observeOverlap(ending, overlapRoot(), ['slow', 'late'], selectedFields(source)),
+    /no payload follows the last one/,
+  );
+});
+
 test.each(differentialSeeds(200))('overlap: generated operation with seed %i', async seed => {
   const { source, gates } = generateOverlap(seed);
   const { native, shim: compatible, stock: reference } = executors(source);

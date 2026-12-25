@@ -808,7 +808,14 @@ repeated failures and async list cancellation.
 
 A source-open failure is a request error without data. Give it, and a failure
 to coerce the field's arguments, the path of the subscription field. An
-abort settles an opening subscription at once. Close a source that opens later.
+abort settles an opening subscription at once. Close a source that opens later,
+or that opened while its resolver aborted the request. No stream is left to
+report that close, so give a host that sets the `sourceCleanup` integration
+option its promise, rejected with the original error. Call the hook at most once
+per opening, also for a close that succeeds, and never for a source that became a
+stream. A hook that throws changes neither the result nor the close. There
+is no such report for the late list sources of `execute()`
+([discarded values](#discarded-resolver-values)).
 A stream's `return()` settles after the source's cleanup and reports its
 failure, including when an abort closed the source first.
 A rejected pull surfaces the original cause, even if iterator cleanup fails.

@@ -4,6 +4,7 @@ import { schemaProfile } from '@gqqql/schema/internal';
 import { parseSchemaExtension } from '@gqqql/schema-parser';
 import { Kind, type Document } from '@gqqql/ast';
 import { describe, expect, test, vi } from 'vitest';
+import { sourceCleanup } from '@gqqql/execution/internal';
 import { createGraphQL } from '../index';
 
 const sdl = `
@@ -807,4 +808,30 @@ test('request and subscription preparation aborts keep fixed public messages und
     expect(subResult.errors).toEqual([{ message: 'Subscription was aborted.' }]);
     expect(responseErrorCause(subResult.errors[0])).toBe(subReason);
   }
+});
+
+// @ref LLP 0009#subscription-source-failures
+test('hands the failed close of an aborted subscription source to the host', async () => {
+  const graphql = createGraphQL({ features: { incrementalDelivery: true } });
+  const failure = new Error('cleanup');
+  const cleanup = vi.fn();
+  const controller = new AbortController();
+  const result = await graphql.subscribe({
+    schema: graphql.schemaFromSDL('type Query { a: Int } type Subscription { ping: Int }'),
+    document: graphql.parse('subscription { ping }'),
+    signal: controller.signal,
+    fallbackSubscribeResolver: () => {
+      controller.abort();
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: async () => ({ done: false, value: 1 }),
+          return: () => Promise.reject(failure),
+        }),
+      };
+    },
+    ...{ [sourceCleanup]: cleanup },
+  });
+  expect(result).toEqual({ errors: [{ message: 'Subscription was aborted.' }] });
+  expect(cleanup).toHaveBeenCalledOnce();
+  await expect(cleanup.mock.calls[0][0]).rejects.toBe(failure);
 });

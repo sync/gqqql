@@ -233,9 +233,11 @@ shrink toward shorter legal paths. Use the usual replay and trace commands, for 
   payload with the model's transition: announced and completed IDs, delivered
   data, contained failures and folded timeouts.
   The projection leaves out schedules the scheduler cannot produce: a failure
-  held back while a read waits, a parent that times out behind an armed flush
-  window, separate payloads for units that are ready together, and bounded
-  streams that settle between reads.
+  held back while a read waits, separate payloads for units that are ready
+  together, and bounded streams that settle between reads. It also leaves out
+  a parent that settles with timed-out fields behind an armed flush window.
+  Expiry flushes that window before the parent can settle, and the replay
+  covers this as `DeadlineExpire` with the parent still pending.
 
 Use the default `traversal: 'paths'` to enumerate complete acyclic schedules.
 For cyclic projections, set `traversal: 'pairs'` and provide a driver that
