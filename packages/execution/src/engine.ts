@@ -36,7 +36,13 @@ import {
   type OperationPlan,
   type SelectionScope,
 } from './plan';
-import { onAbort, type AbortSource, StreamCancellation } from './stream';
+import {
+  discardLateSource,
+  isSourceStream,
+  onAbort,
+  type AbortSource,
+  StreamCancellation,
+} from './stream';
 import type { IncrementalDelivery, StageCollector, StageSignalHolder } from './incremental';
 import { canProjectArrays, responseRecord, wideResponseThreshold } from './projector';
 import { expansionBudget, isList, type ExpansionBudget } from './expansion';
@@ -345,6 +351,7 @@ function createWork<Fields extends WorkFields>(
 }
 
 const shallowQueueLimit = 32;
+const maxUnreadEntries = 1024;
 const smallWaveLimit = 8;
 type Wave = Work | Work[] | Map<SelectionScope, Map<ObjectType, Work>>;
 
@@ -2744,6 +2751,11 @@ export class Engine<Context> {
 
     if (!positions.length) return;
 
+    const { type } = field.definition;
+    const unread =
+      this.asyncLists && isList(type)
+        ? (value: unknown) => this.closeUnread(value, type)
+        : undefined;
     const signals: SignalScope[] = [];
     const access = this.batchField(field, args, positions, signals);
     try {
@@ -2767,7 +2779,7 @@ export class Engine<Context> {
               try {
                 if (isAlive(position)) {
                   this.complete(field.definition.type, position, values[i], field, access.args);
-                } else quietEntry(values, i);
+                } else this.closeUnread(quietEntry(values, i), type);
               } catch (cause) {
                 this.fail(position, field, cause);
               }
@@ -2817,12 +2829,12 @@ export class Engine<Context> {
             try {
               if (!isAlive(position)) {
                 if (position.ownedSignals) this.releaseSignals(position.ownedSignals);
-                quietEntry(values, i);
+                this.closeUnread(quietEntry(values, i), type);
                 continue;
               }
               if (this.deadlineMisses) {
                 this.missDeadline([position]);
-                quietEntry(values, i);
+                this.closeUnread(quietEntry(values, i), type);
                 continue;
               }
               const entry = values[i];
@@ -2848,6 +2860,8 @@ export class Engine<Context> {
                   1,
                   undefined,
                   trackShared ? () => releaseShared(position) : undefined,
+                  undefined,
+                  unread,
                 );
                 if (trackShared && !this.rootPosition.dead && isAlive(position)) {
                   (pendingPositions ??= []).push(position);
@@ -2895,6 +2909,7 @@ export class Engine<Context> {
           }
         },
         2,
+        unread && (values => this.closeUnreadEntries(values, type)),
       );
     } catch (cause) {
       if (deadlinePassed(this.deadline)) {
@@ -3343,6 +3358,7 @@ export class Engine<Context> {
     for (let i = 0; i < length; i++) {
       if (this.errors !== undefined && !isBatchAlive(batch, i)) continue;
       if (this.deadlineMisses) return [i, undefined];
+
       const data = datas[i];
       const view = new LazyPositionResolverView(field, args, state, batch, i);
       try {
@@ -3817,11 +3833,13 @@ export class Engine<Context> {
         }
         if (this.rootPosition.dead) {
           quiet(value);
+          this.closeUnread(value, field.definition.type);
           return;
         }
         if (this.deadlineMisses) {
           this.missDeadline([position]);
           quiet(value);
+          this.closeUnread(value, field.definition.type);
           continue;
         }
         if (!pending(value)) {
@@ -3927,6 +3945,30 @@ export class Engine<Context> {
     return false;
   }
 
+  // @ref LLP 0009#discarded-resolver-values
+  private closeUnread(value: unknown, type: TypeRef): void {
+    if (!this.asyncLists || value === null || typeof value !== 'object') return;
+    const list = type.kind === Kind.NonNullType ? type.type : type;
+    if (list.kind !== Kind.ListType) return;
+    try {
+      if (value instanceof Promise) {
+        void Promise.prototype.then.call(
+          value,
+          resolved => this.closeUnread(resolved, type),
+          () => undefined,
+        );
+      } else if (isSourceStream(value)) {
+        void discardLateSource(value);
+      } else if (isList(list.type)) this.closeUnreadEntries(value, list.type);
+    } catch {}
+  }
+
+  private closeUnreadEntries(values: unknown, type: TypeRef): void {
+    if (!this.asyncLists || !Array.isArray(values)) return;
+    const length = Math.min(values.length, maxUnreadEntries);
+    for (let i = 0; i < length; i++) this.closeUnread(quietEntry(values, i, -1), type);
+  }
+
   private canComplete(position: Position, value: unknown): boolean {
     if (this.errors !== undefined && !isAlive(position)) {
       quiet(value);
@@ -3949,7 +3991,7 @@ export class Engine<Context> {
     fieldValue = true,
     synchronous = false,
   ): void {
-    if (!this.canComplete(position, value)) return;
+    if (!this.canComplete(position, value)) return this.closeUnread(value, type);
     try {
       if (this.completeSpecial(type, position, value, field, args, fieldValue, synchronous)) return;
       if (value == null) {
@@ -4349,6 +4391,7 @@ export class Engine<Context> {
       undefined,
       undefined,
       owner,
+      this.asyncLists && isList(type) ? value => this.closeUnread(value, type) : undefined,
     );
   }
 
@@ -4754,15 +4797,18 @@ export class Engine<Context> {
       : undefined;
     if (!isAlive(position) || this.cancellation?.aborted) {
       quiet(value);
+      this.closeUnread(value, field.definition.type);
       return true;
     }
     if (stream && 'stopped' in stream) {
       if (stream.stopped === 'timeout') this.expireList(position, value);
       else quiet(value);
+      this.closeUnread(value, field.definition.type);
       return true;
     }
     if (stream && 'error' in stream) {
       quiet(value);
+      this.closeUnread(value, field.definition.type);
       this.failRecord(position, field, stream.error);
       return true;
     }
@@ -4780,6 +4826,7 @@ export class Engine<Context> {
     const add = (entry: unknown) => {
       if (!isAlive(position)) {
         quiet(entry);
+        this.closeUnread(entry, type);
         return;
       }
       if (this.deadlineMisses) {
@@ -5031,17 +5078,29 @@ export class Engine<Context> {
     success: (value: T) => void,
     failure: (cause: unknown) => void,
     depth = 1,
+    unread?: (value: unknown) => void,
   ): void {
     if (!pending(value, depth)) {
       if (deadlinePassed(this.deadline)) {
         this.missDeadline(positions);
         quiet(value, depth);
+        unread?.(value);
         return;
       }
       success(value);
       return;
     }
-    this.settlePending(value, positions, success, failure, depth);
+    this.settlePending(
+      value,
+      positions,
+      success,
+      failure,
+      depth,
+      undefined,
+      undefined,
+      undefined,
+      unread,
+    );
   }
 
   private settlePending<T>(
@@ -5053,10 +5112,12 @@ export class Engine<Context> {
     cursor?: ListCursor,
     abandoned?: () => void,
     cursorOwner?: Position,
+    unread?: (value: unknown) => void,
   ): void {
     this.useQueue();
     if (this.rootPosition.dead) {
       quiet(value, depth);
+      if (unread) void Promise.resolve(value).then(unread, () => undefined);
       abandonCursorOwner(cursorOwner);
       return;
     }
@@ -5072,6 +5133,7 @@ export class Engine<Context> {
         value => {
           if (!this.takeTicket(ticket)) {
             quiet(value, depth);
+            unread?.(value);
             releaseTicketOwner(ticket, true);
             abandoned?.();
             return;
@@ -5116,7 +5178,11 @@ export class Engine<Context> {
     args: Arguments,
   ): void {
     this.useQueue();
-    if (this.rootPosition.dead) return quiet(value);
+    if (this.rootPosition.dead) {
+      quiet(value);
+      this.closeUnread(value, field.definition.type);
+      return;
+    }
 
     const ticket = { positions: [position] };
     (this.active ??= new Set()).add(ticket);
@@ -5124,7 +5190,11 @@ export class Engine<Context> {
     try {
       Promise.resolve(value).then(
         value => {
-          if (!this.takeTicket(ticket)) return quiet(value);
+          if (!this.takeTicket(ticket)) {
+            quiet(value);
+            this.closeUnread(value, field.definition.type);
+            return;
+          }
           try {
             if (position.ownedSignals) this.releaseSignals(position.ownedSignals);
             this.complete(field.definition.type, position, value, field, args);
@@ -5168,6 +5238,7 @@ export class Engine<Context> {
       value => {
         if (!this.takeColumnPosition(column, slot, position)) {
           quiet(value);
+          this.closeUnread(value, field.definition.type);
           return;
         }
         if (position.ownedSignals) this.releaseSignals(position.ownedSignals);

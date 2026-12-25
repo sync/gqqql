@@ -80,7 +80,7 @@ import {
   type ResolverRegistry,
 } from './resolvers';
 import type { ExecutionResult, GraphQLResult, IncrementalPayload, RequestError } from './response';
-import { isSourceStream, responseStream, type AbortSource } from './stream';
+import { discardLateSource, isSourceStream, responseStream, type AbortSource } from './stream';
 import { IndexedResolverView } from './indexed-resolver-view';
 import {
   deadlineError,
@@ -958,15 +958,6 @@ function eventExecutor<Context>(
       throw cause;
     }
   };
-}
-
-// @ref LLP 0011#subscription-boundary
-async function discardLateSource(source: AsyncIterable<unknown>): Promise<void> {
-  try {
-    await source[Symbol.asyncIterator]().return?.();
-  } catch {
-    // NOTE(@kitten): Cancellation already settled the caller's setup result.
-  }
 }
 
 function openSplitSource<Context>(

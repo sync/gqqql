@@ -854,6 +854,12 @@ Isolate descriptor failures per entry. Skip accessors, inherited entries,
 arbitrary thenables and nesting beyond the active cleanup depth. Resolver code owns promises
 hidden behind those boundaries.
 
+When a discarded result of a list field is an async iterable, open it and call
+its iterator's `return()`, so a cursor that arrives after an abort is
+released. Apply this to promises, batch entries and nested lists that the
+engine had not opened. Cover at most 1024 entries of an array. Leave values of other
+fields and of loaders alone.
+
 On early list exit observe the item already pulled. Scan stored array
 entries from the start because a custom iterator may yield in any order.
 Never pull another item for cleanup.

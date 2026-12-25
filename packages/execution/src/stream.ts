@@ -14,6 +14,15 @@ export function isSourceStream(value: unknown): value is AsyncIterable<unknown> 
   );
 }
 
+// @ref LLP 0011#subscription-boundary
+export async function discardLateSource(source: AsyncIterable<unknown>): Promise<void> {
+  try {
+    await source[Symbol.asyncIterator]().return?.();
+  } catch {
+    // NOTE(@kitten): Cancellation already settled the caller's result.
+  }
+}
+
 export interface AbortSource {
   readonly aborted: boolean;
   readonly reason: unknown;
