@@ -41,6 +41,11 @@ Report problems with this package to
   closed.
 - **Opening subscriptions.** `subscribe()` settles when its signal aborts, even if the
   source is still opening. Errors from opening one have the field's `path`.
+- **Late subscription sources.** Set `[sourceCleanup]` on a request, with the symbol
+  from `/execution/internal`, to receive the close of a source that opened after the
+  request was aborted: `(cleanup: Promise<void>) => void`. The promise rejects with the
+  original error. Runners do not pass it on. List sources that open after `execute()` was
+  aborted are closed without such a report.
 - **Rule errors.** The `report()` of a validation rule takes `extensions` as its
   third argument.
 - **One package.** Upstream publishes thirteen packages. This one bundles eleven
@@ -92,6 +97,7 @@ if (Symbol.asyncIterator in result) {
 
 The number after `fork` counts releases on the same upstream version.
 
+- The next release adds `sourceCleanup`.
 - `0.1.1-fork.1` takes in gqqql 0.1.1, except for its `@defer` change.
 - `0.1.0-fork.3` fails on a null condition also when a resolver has read the selection
   first, and makes `ownedArguments` cheaper.
