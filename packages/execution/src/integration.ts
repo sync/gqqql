@@ -22,6 +22,8 @@ export const validatedDocument = Symbol.for('gqqql.execution.validatedDocument')
 export const directResolver = Symbol.for('gqqql.execution.directResolver');
 /** Gives each resolver call its own arguments, as GraphQL.js does. */
 export const ownedArguments = Symbol.for('gqqql.execution.ownedArguments');
+/** Receives the close of a subscription source that opened after its request was aborted. */
+export const sourceCleanup = Symbol.for('gqqql.execution.sourceCleanup');
 export interface DirectColumnAccessor {
   readonly node: Field;
   readonly mergedNodes?: readonly Field[];
@@ -54,4 +56,5 @@ export interface ExecutionIntegrationOptions<Context = unknown>
   readonly [returnedErrors]?: boolean;
   readonly [validatedDocument]?: boolean;
   readonly [ownedArguments]?: boolean;
+  readonly [sourceCleanup]?: (cleanup: Promise<void>) => void;
 }

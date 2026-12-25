@@ -24,6 +24,7 @@ export {
   ownedArguments,
   disableErrorPropagation,
   returnedErrors,
+  sourceCleanup,
   validatedDocument,
   type DirectColumnAccessor,
   type DirectColumnBinder,
