@@ -161,14 +161,22 @@ export async function runIncrementalLifecycle(api, plan, _delays, observe) {
         ...(f.completed ?? []).flatMap(c => c.errors ?? []),
       ]);
       assert.ok(allErrors.some(e => e.extensions?.code === 'OPERATION_TIMEOUT'));
-      if (deferOutcome === 'timeout') {
-        const { id } = frames.flatMap(f => f.pending ?? []).find(entry => entry.label === 'dA');
+      if (deferOutcome !== 'fail') {
+        const pending = frames.flatMap(f => f.pending ?? []);
+        const { id } = pending.find(entry => entry.label === 'dA');
         const own = frames
           .flatMap(f => [...(f.incremental ?? []), ...(f.completed ?? [])])
           .filter(entry => entry.id === id);
+        const errors = own.flatMap(entry => entry.errors ?? []);
         assert.ok(
-          own.flatMap(entry => entry.errors ?? []).some(e => e.extensions?.code === 'OPERATION_TIMEOUT'),
+          errors.some(e => e.extensions?.code === 'OPERATION_TIMEOUT'),
           'a deferred fragment that times out reports it under its own ID',
+        );
+        assert.equal(pending.some(entry => entry.label === 'dChild'), false);
+        assert.deepEqual(own.flatMap(entry => entry.data ?? []), [{ a: 'ok', child: null }]);
+        assert.ok(
+          errors.some(e => e.path?.join('.') === 'box.child'),
+          'the child of a settled fragment folds into its patch at the deadline',
         );
       }
       observe('timedOut', true);
