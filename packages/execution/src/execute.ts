@@ -969,12 +969,12 @@ async function discardLateSource(source: AsyncIterable<unknown>): Promise<void> 
   }
 }
 
-function openSplitSource<Context>(
+function openCancellableSource<Context>(
   request: ExecutionRequest<Context>,
   prepared: PreparedSubscription,
+  onSourceOpen?: () => void,
 ) {
-  normalizeMaxFieldErrors(request.maxFieldErrors);
-  const result = openSource(request, prepared);
+  const result = openSource(request, prepared, onSourceOpen);
   const parent = request.signal;
   if (!parent) return result;
   if (!pending(result)) {
@@ -1021,7 +1021,10 @@ export function prepareSplitSubscription<Context>(
   return {
     operation: prepared.operation.operation,
     variables: prepared.variables,
-    open: source => openSplitSource(source, prepared),
+    open(source) {
+      normalizeMaxFieldErrors(source.maxFieldErrors);
+      return openCancellableSource(source, prepared);
+    },
     execute(event) {
       normalizeMaxFieldErrors(event.maxFieldErrors);
       return executeEvent(event.root, event.signal, undefined, event);
@@ -1046,7 +1049,7 @@ export function subscribeWithEventSchema<Context>(
   const prepared = prepareSubscription(request, eventSchema);
   if ('errors' in prepared) return prepared;
 
-  const result = openSource(request, prepared, onSourceOpen);
+  const result = openCancellableSource(request, prepared, onSourceOpen);
   const finish = (outcome: Awaited<typeof result>) => {
     if ('errors' in outcome) return outcome;
     try {

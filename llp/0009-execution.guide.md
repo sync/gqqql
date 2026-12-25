@@ -805,6 +805,8 @@ checks event results against it. Shim tests also exercise pending siblings,
 repeated failures and async list cancellation.
 
 A source-open failure is a request error without data or a response path.
+An abort settles an opening subscription at once. Close a source that opens
+later.
 A rejected pull surfaces the original cause, even if iterator cleanup fails.
 The runner maps that failure to its transport representation (LLP 0016).
 
