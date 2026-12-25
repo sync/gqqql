@@ -64,8 +64,8 @@ export const mutants = [
   {
     id: 'collect-ignore-skip',
     file: 'packages/execution/src/plan.ts',
-    find: "    if (directive.name === 'skip' ? value === true : value !== true) return false;",
-    replace: "    if (directive.name === 'include' && value !== true) return false;",
+    find: '  if (skip === true) return false;',
+    replace: '',
   },
   {
     id: 'collect-drop-merged-selections',

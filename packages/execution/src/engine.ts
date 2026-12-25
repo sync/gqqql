@@ -1578,7 +1578,11 @@ export class Engine<Context> {
     private readonly baseBoundary?: ResponsePath,
     private readonly stage?: StageCollector,
   ) {
-    if (plan.bindings || plan.delivery) {
+    if (
+      plan.bindings ||
+      plan.delivery ||
+      plan.operation.variables.some(({ type }) => type.kind !== Kind.NonNullType)
+    ) {
       const resolve = this.resolveRecord;
       this.resolveRecord = work => this.resolveScopedRecord(work, resolve);
     }

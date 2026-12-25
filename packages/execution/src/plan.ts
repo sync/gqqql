@@ -299,25 +299,54 @@ export function literal(
       : undefined;
 }
 
-function allows(
+// @ref LLP 0009#field-plans
+function condition(
   directives: readonly Directive[],
-  variables: Readonly<Record<string, unknown>>,
+  variables: ValueMap,
   budget?: SelectionIndex,
-): boolean {
+  partialLocals?: ReadonlyMap<string, unknown>,
+): boolean | null {
   budget?.charge(directives.length);
+  let skip: unknown = false;
+  let include: unknown = true;
   for (const directive of directives) {
     if (directive.name !== 'skip' && directive.name !== 'include') continue;
     budget?.charge(directive.arguments.length);
     let value: unknown;
     for (const arg of directive.arguments) {
       if (arg.name === 'if') {
-        value = literal(arg.value, variables);
+        const input = arg.value;
+        if (input.kind === Kind.Null) value = null;
+        else if (input.kind === Kind.Variable && partialLocals?.has(input.name)) {
+          value = partialLocals.get(input.name);
+        } else value = literal(input, variables);
         break;
       }
     }
-    if (directive.name === 'skip' ? value === true : value !== true) return false;
+    if (directive.name === 'skip') skip = value;
+    else include = value;
   }
-  return true;
+
+  if (skip === null) return null;
+  if (skip === true) return false;
+  return include === null ? null : include === true || include === unknownVariable;
+}
+
+function allows(
+  directives: readonly Directive[],
+  variables: Readonly<Record<string, unknown>>,
+  budget?: SelectionIndex,
+): boolean {
+  const allowed = condition(directives, variables, budget);
+  if (allowed !== null) return allowed;
+  if (budget) {
+    budget.failed = true;
+    return false;
+  }
+  throw new FragmentArgumentError({
+    message: 'Expected a non-null input value.',
+    extensions: { inputPath: ['if'] },
+  });
 }
 
 export type CollectionStop = 'abort' | 'timeout' | undefined;
@@ -507,8 +536,9 @@ function coerceDefer(
   ).coerce(variables);
   if (custom && stopped?.()) return undefined;
   if (!result.ok) {
-    if (inspection) return { active: true, label: undefined };
-    throw new FragmentArgumentError(result.error);
+    if (!inspection) throw new FragmentArgumentError(result.error);
+    inspection.failed = true;
+    return { active: true, label: undefined };
   }
   const outcome: DeferOutcome = {
     active: result.value.if !== false,
@@ -597,7 +627,10 @@ export function collectFields(
   omissions?: Omissions,
 ): readonly FieldPlan[] {
   let immediate = inspection?.fields.partition && !scope.inherited ? scope : undefined;
-  inspection?.charge(scope.sets.length);
+  if (inspection) {
+    inspection.failed = false;
+    inspection.charge(scope.sets.length);
+  }
   if (scope instanceof RecipeScope) {
     if (!incremental && !requireKnownFields) {
       inspection?.charge(scope.groups.length);
@@ -836,7 +869,7 @@ export function collectFields(
       fields[slot] = mergeFields(operation, group, incremental || !!immediate);
     }
   }
-  if (immediate && !stoppedReason) {
+  if (immediate && !stoppedReason && !inspection!.failed) {
     inspection!.fields.storePartition(immediate, type, { fields, deferred: [] });
   }
   return fields;
@@ -932,36 +965,6 @@ export function rootFieldSchedule(operation: OperationPlan): FieldPlan | undefin
 }
 
 const unknownVariable = Symbol();
-
-function allowsConservative(
-  directives: readonly Directive[],
-  variables: ValueMap,
-  partialLocals?: ReadonlyMap<string, unknown>,
-): boolean {
-  if (!partialLocals) return allows(directives, variables);
-  for (const directive of directives) {
-    if (directive.name !== 'skip' && directive.name !== 'include') continue;
-
-    const argument = directive.arguments.find(item => item.name === 'if');
-    if (!argument) continue;
-
-    let value: unknown;
-    if (argument.value.kind === Kind.Boolean) {
-      value = argument.value.value;
-    } else if (argument.value.kind === Kind.Variable) {
-      const name = argument.value.name;
-      value = partialLocals.has(name)
-        ? partialLocals.get(name)
-        : InputPlan.variable(variables, name);
-      if (value === unknownVariable) continue;
-    } else {
-      continue;
-    }
-    const excluded = directive.name === 'skip' ? value === true : value !== true;
-    if (excluded) return false;
-  }
-  return true;
-}
 
 function buildPartialLocals(
   schema: Schema,
@@ -1150,11 +1153,10 @@ function probeDeferredGroup(
       }
 
       const node = nodes[index++];
-      if (
-        node.directives.length &&
-        !allowsConservative(node.directives, currentVariables, currentPartial)
-      ) {
-        continue;
+      if (node.directives.length) {
+        const allowed = condition(node.directives, currentVariables, undefined, currentPartial);
+        if (allowed === null) hasLiveWork = true;
+        if (!allowed) continue;
       }
       if (node.kind === Kind.Field) {
         if (!getField(operation.schema, type, node.name)) continue;
