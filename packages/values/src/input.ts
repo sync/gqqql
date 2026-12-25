@@ -491,6 +491,60 @@ export function compileArgumentCoercion(
   };
 }
 
+type OwnedArguments = (values: ValueMap) => ValueMap;
+
+// @ref LLP 0009#field-plans
+export function compileOwnedArguments(
+  schema: Schema,
+  definitions: readonly Definition[],
+  args: readonly Argument[],
+): OwnedArguments {
+  function compileValue(type: TypeRef, literal: Value | undefined) {
+    if (!literal || literal.kind === Kind.Variable) return;
+
+    const nullable = nullableType(type);
+    if (nullable.kind === Kind.ListType) {
+      const items = literal.kind === Kind.List ? literal.items : [literal];
+      const owned = items.map(item => compileValue(nullable.type, item));
+      if (!owned.some(Boolean)) {
+        return (value: unknown): unknown => (Array.isArray(value) ? value.slice() : value);
+      }
+      return (value: unknown): unknown =>
+        Array.isArray(value) ? value.map((item, index) => owned[index]?.(item) ?? item) : value;
+    }
+
+    const named = inputType(schema, nullable);
+    if (named?.kind !== Kind.InputObjectType) return;
+
+    const copy = compileRecord(named.fields, literal.kind === Kind.Object ? literal.fields : []);
+    return (value: unknown): unknown => (record(value) ? copy(value) : value);
+  }
+
+  function compileRecord(
+    definitions: readonly Definition[],
+    supplied: readonly { readonly name: string; readonly value: Value }[],
+  ): OwnedArguments {
+    const literals = new Map(supplied.map(({ name, value }) => [name, value]));
+    const slots: [name: string, own: (value: unknown) => unknown][] = [];
+    for (const { name, type } of definitions) {
+      const own = compileValue(type, literals.get(name));
+      if (own) slots.push([name, own]);
+    }
+    if (!definitions.length) return map;
+
+    return values => {
+      const copy = map();
+      for (const name in values) copy[name] = values[name];
+      for (const [name, own] of slots) {
+        if (copy[name] != null) copy[name] = own(copy[name]);
+      }
+      return copy;
+    };
+  }
+
+  return compileRecord(definitions, args);
+}
+
 export type ArgumentLayout = number | 'prefix' | 'indexed';
 
 const enum ArgumentStep {

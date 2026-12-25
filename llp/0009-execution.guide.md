@@ -359,6 +359,13 @@ their input objects and lists as each owned container is completed. Include
 defaults and fragment bindings. Freeze each container shallowly so diagnostics
 never traverse caller inputs or opaque scalar results. Keep sharing and
 identity unchanged in every mode. See LLP 0011 for shim adaptation.
+Hosts that promise resolvers their own arguments, such as the shim, set the
+`ownedArguments` integration option. Each call then receives a new argument
+record whose literal lists and input objects are also new. Values that come
+from variables and defaults stay shared, as in GraphQL.js 17.1. Custom scalar
+values stay shared too, so each literal is still coerced once. Leave the copies
+unfrozen. A field that declares no arguments gets a new empty record without
+compiling a copy. Without the option no copy is made.
 Preserve input error extensions when adding `inputPath`.
 Link input error segments during propagation. Materialize the path only
 when a consumer reads it.
@@ -915,7 +922,7 @@ using one to mutate a sibling or rebind a resolver is outside the
 contract. Callers may change bindings and inputs between requests.
 Treat mutation of resolver arguments or shared coerced input during a request
 as outside the contract. Pass the same request-local values without
-defensive deep copies. Use deeply readonly types for structured callback
+defensive deep copies unless the host sets `ownedArguments`. Use deeply readonly types for structured callback
 inputs where the native types describe their shape. Opaque values and
 compatibility signatures retain their existing types.
 

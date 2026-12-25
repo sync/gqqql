@@ -1,6 +1,7 @@
 import { ParsedRoot, observeDocument, requiresIncrementalDelivery } from '@gqqql/ast/internal';
 import {
   operationCost,
+  ownedArguments,
   preparedVariables,
   subscriptionEventDeadline,
   returnedErrors,
@@ -21,7 +22,9 @@ import { EMPTY_VALUES, type CoercionOptions, type ValueMap } from '@gqqql/values
 import {
   resolveEnumValues,
   compileFieldInputs,
+  compileOwnedArguments,
   coerceVariables,
+  createValueMap,
   finishInput,
   inputPlan,
   InputPlan,
@@ -406,7 +409,8 @@ function bindPlainRoot<Context>(
     prepared?.coercion ?? createCoercion(request.scalars, noArguments, inputs?.enums);
   let value: unknown;
   try {
-    value = resolver(request.root, EMPTY_VALUES, request.context!);
+    const owned = (request as ExecutionIntegrationOptions<Context>)[ownedArguments];
+    value = resolver(request.root, owned ? createValueMap() : EMPTY_VALUES, request.context!);
     if (
       !cancellation?.aborted &&
       (value == null
@@ -854,11 +858,18 @@ function openSource<Context>(
   if (deadline !== undefined && deadlinePassed(deadline)) return { errors: [deadlineError] };
   if (!args.ok) return requestError([args.error]);
 
+  const values = (request as ExecutionIntegrationOptions<Context>)[ownedArguments]
+    ? compileOwnedArguments(
+        operation.schema,
+        field.definition.arguments,
+        field.node.arguments,
+      )(args.value)
+    : args.value;
   onSourceOpen?.();
   let signal = request.signal;
   const sourceField = new IndexedResolverView(
     field,
-    args.value,
+    values,
     { plan: operation, variables, scopes: operation.bindings?.scopes },
     () => [field.responseKey],
     () => (signal ??= new AbortController().signal),
@@ -887,7 +898,7 @@ function openSource<Context>(
       lookup(request.subscribeResolvers, field.coordinate!) ??
       request.fallbackSubscribeResolver ??
       defaultField;
-    const source = resolve(request.root, args.value, request.context as Context, sourceField);
+    const source = resolve(request.root, values, request.context as Context, sourceField);
     return pending(source) ? Promise.resolve(source).then(finish, sourceFailure) : finish(source);
   } catch (cause) {
     return sourceFailure(cause);

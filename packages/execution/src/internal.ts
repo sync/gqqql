@@ -22,6 +22,7 @@ export {
   defaultMethod,
   directResolver,
   disableErrorPropagation,
+  ownedArguments,
   returnedErrors,
   validatedDocument,
   type DirectColumnAccessor,

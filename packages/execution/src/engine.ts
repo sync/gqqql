@@ -2,6 +2,7 @@ import {
   defaultMethod,
   directResolver,
   disableErrorPropagation,
+  ownedArguments,
   returnedErrors,
   type DirectColumnAccessor,
   type DirectColumnBinder,
@@ -22,6 +23,8 @@ import {
 import { type ScalarHooks, EMPTY_VALUES, type CoercionResult } from '@gqqql/values';
 import {
   builtinPropertyResultCoercers,
+  compileOwnedArguments,
+  createValueMap,
   directScalarResult,
   type EnumMappings,
 } from '@gqqql/values/internal';
@@ -1539,6 +1542,10 @@ export class Engine<Context> {
   private argumentsCache?: Map<FieldPlan, ReturnType<Coercion['arguments']>>;
   private active: Set<Pending | PendingColumn> | undefined;
   private currentCursors: ListCursor[] | undefined;
+  private readonly ownsArguments: boolean;
+  private owned: Map<FieldPlan, ReturnType<typeof compileOwnedArguments>> | undefined;
+  private ownedField: FieldPlan | undefined;
+  private ownedCopy: ReturnType<typeof compileOwnedArguments> | undefined;
   private pendingIndex: PendingIndex | undefined;
   private scannedPending = false;
   private abortListener?: () => void;
@@ -1583,6 +1590,7 @@ export class Engine<Context> {
       this.resolveRecord = work => this.resolveScopedRecord(work, resolve);
     }
     this.context = options.context as Context;
+    this.ownsArguments = (options as ExecutionIntegrationOptions<Context>)[ownedArguments] === true;
     this.maxFieldErrors =
       delivery?.maxFieldErrors ??
       (options as ExecutionIntegrationOptions<Context>).maxFieldErrors ??
@@ -2745,7 +2753,7 @@ export class Engine<Context> {
     if (!positions.length) return;
 
     const signals: SignalScope[] = [];
-    const access = this.batchField(field, args, positions, signals);
+    const access = this.batchField(field, this.argumentsFor(field, args), positions, signals);
     try {
       this.settle(
         batch(access, parents, this.context),
@@ -2940,20 +2948,22 @@ export class Engine<Context> {
       let child: Target;
       try {
         let value: unknown;
-        if (plain) value = plain(parent, EMPTY_VALUES, this.context);
+        if (plain) value = plain(parent, this.argumentsFor(field, EMPTY_VALUES), this.context);
         else if (resolve) {
           position = createPosition(record.position, key, required, record.data);
-          const view = this.resolverFieldAt(field, EMPTY_VALUES, position);
-          value = resolve(parent, EMPTY_VALUES, this.context, view);
+          const args = this.argumentsFor(field, EMPTY_VALUES);
+          const view = this.resolverFieldAt(field, args, position);
+          value = resolve(parent, args, this.context, view);
         } else {
           const property = readFieldProperty(parent, field.name);
           if (typeof property === 'function') {
             position = createPosition(record.position, key, required, record.data);
-            const view = this.resolverFieldAt(field, EMPTY_VALUES, position);
+            const args = this.argumentsFor(field, EMPTY_VALUES);
+            const view = this.resolverFieldAt(field, args, position);
             const adapter = (this.options as ExecutionIntegrationOptions<Context>)[defaultMethod];
             value = adapter
-              ? adapter(property, parent, EMPTY_VALUES, this.context, view)
-              : property.call(parent, EMPTY_VALUES, this.context, view);
+              ? adapter(property, parent, args, this.context, view)
+              : property.call(parent, args, this.context, view);
           } else value = property;
         }
         if (this.rootPosition.dead) {
@@ -3041,6 +3051,25 @@ export class Engine<Context> {
     const key = field.responseKey;
     record.data[key] = null;
     return createPosition(record.position, key, !field.nullable, record.data);
+  }
+
+  // @ref LLP 0009#field-plans
+  private argumentsFor(field: FieldPlan, args: Arguments): Arguments {
+    if (!this.ownsArguments) return args;
+
+    const { definition, node } = field;
+    if (!definition.arguments.length) return createValueMap();
+    if (this.ownedField !== field) {
+      const compiled = (this.owned ??= new Map());
+      let copy = compiled.get(field);
+      if (!copy) {
+        copy = compileOwnedArguments(this.plan.schema, definition.arguments, node.arguments);
+        compiled.set(field, copy);
+      }
+      this.ownedField = field;
+      this.ownedCopy = copy;
+    }
+    return this.ownedCopy!(args);
   }
 
   private resolverFieldAt(plan: FieldPlan, args: Arguments, position: Position): ResolverField {
@@ -3290,7 +3319,7 @@ export class Engine<Context> {
       const data = datas[i];
       try {
         const value = resolve
-          ? resolve(source, args, context)
+          ? resolve(source, this.argumentsFor(field, args), context)
           : useProperty
             ? readFieldProperty(source, name)
             : this.metaField(field, source, args);
@@ -3343,10 +3372,12 @@ export class Engine<Context> {
     for (let i = 0; i < length; i++) {
       if (this.errors !== undefined && !isBatchAlive(batch, i)) continue;
       if (this.deadlineMisses) return [i, undefined];
+
       const data = datas[i];
-      const view = new LazyPositionResolverView(field, args, state, batch, i);
+      const given = this.argumentsFor(field, args);
+      const view = new LazyPositionResolverView(field, given, state, batch, i);
       try {
-        const value = rich(sources[i], args, context, view);
+        const value = rich(sources[i], given, context, view);
         if (this.rootPosition.dead) {
           quiet(value);
           return;
@@ -3562,9 +3593,10 @@ export class Engine<Context> {
       try {
         let value: unknown;
         if (rich) {
-          view = new LazyPositionResolverView(field, args, state!, batch, i);
-          value = rich(source, args, context, view);
-        } else if (resolve) value = resolve(source, args, context);
+          const given = this.argumentsFor(field, args);
+          view = new LazyPositionResolverView(field, given, state!, batch, i);
+          value = rich(source, given, context, view);
+        } else if (resolve) value = resolve(source, this.argumentsFor(field, args), context);
         else value = readFieldProperty(source, name);
         if (this.rootPosition.dead) {
           quiet(value);
@@ -3674,9 +3706,10 @@ export class Engine<Context> {
       try {
         let value: unknown;
         if (rich) {
-          view = new LazyPositionResolverView(field, args, state!, position, data);
-          value = rich(source, args, this.context, view);
-        } else if (resolve) value = resolve(source, args, this.context);
+          const given = this.argumentsFor(field, args);
+          view = new LazyPositionResolverView(field, given, state!, position, data);
+          value = rich(source, given, this.context, view);
+        } else if (resolve) value = resolve(source, this.argumentsFor(field, args), this.context);
         else {
           value = useProperty
             ? readFieldProperty(source, field.name)
@@ -3793,24 +3826,21 @@ export class Engine<Context> {
         if (first && (plain || resolve || !useProperty)) {
           value = prefetched[1];
         } else if (plain) {
-          value = plain(parent, valueArgs, this.context);
+          value = plain(parent, this.argumentsFor(field, valueArgs), this.context);
         } else if (resolve) {
-          value = resolve(
-            parent,
-            valueArgs,
-            this.context,
-            this.resolverFieldAt(field, valueArgs, position),
-          );
+          const args = this.argumentsFor(field, valueArgs);
+          value = resolve(parent, args, this.context, this.resolverFieldAt(field, args, position));
         } else if (!useProperty) {
           value = this.metaField(field, parent, valueArgs);
         } else {
           const property = first ? prefetched[1] : readFieldProperty(parent, field.name);
           if (typeof property === 'function') {
-            const view = this.resolverFieldAt(field, valueArgs, position);
+            const args = this.argumentsFor(field, valueArgs);
+            const view = this.resolverFieldAt(field, args, position);
             const adapter = (this.options as ExecutionIntegrationOptions<Context>)[defaultMethod];
             value = adapter
-              ? adapter(property, parent, valueArgs, this.context, view)
-              : property.call(parent, valueArgs, this.context, view);
+              ? adapter(property, parent, args, this.context, view)
+              : property.call(parent, args, this.context, view);
           } else {
             value = property;
           }

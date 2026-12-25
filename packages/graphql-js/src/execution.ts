@@ -7,6 +7,7 @@ import {
   preparedVariables,
   prepareSplitSubscription,
   type SplitSubscription,
+  ownedArguments,
   returnedErrors,
   responseLimits,
   type DirectColumnAccessor,
@@ -1742,6 +1743,7 @@ function adaptRequest(
       validate: false,
       [defaultMethod]: ExecutionAdapter.adaptMethod,
       [directResolver]: directResolvers,
+      [ownedArguments]: true,
       [returnedErrors]: true,
       [disableErrorPropagation]:
         subscription?.localErrors ??
