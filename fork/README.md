@@ -8,29 +8,30 @@ upstream has not released. Unless you need one of the differences below, use the
 Report problems with this package to
 [sync/gqqql](https://github.com/sync/gqqql/issues), not upstream.
 
-## Differences from gqqql 0.1.0
+## Differences from gqqql 0.1.1
 
-- **Overlapping `@defer`.** A deferred fragment that selects a field its parent
-  or another fragment also selects is still deferred. gqqql 0.1.0 puts the whole
-  selection in the first payload. Each shared field runs once and arrives no later
-  than the first fragment selecting it that succeeds.
-- **Batching of deferred list rows.** `rows { id ... @defer { id price } }` now
-  defers `price`, so its batch resolver or loader runs once per row. gqqql does the
-  same when the fragment leaves out `id`. Defer around the list to keep one call:
-  `rows { id } ... @defer { rows { id price } }`.
-- **Limits.** The overlapping fragments of an object arrive with their parent, as in
-  gqqql 0.1.0, when there are 64 or more of them or when `maxPending` has no room
-  for all of them.
+- **Overlapping `@defer`.** gqqql 0.1.1 also defers a fragment that shares fields
+  with its parent or another fragment
+  ([#24](https://github.com/kitten/gqqql/pull/24)). This package keeps its own
+  version, which it had first. Each shared field still runs once. Patches can come in
+  a different order and be split differently.
 - **Failed fragments and streams.** One that fails no longer completes its
-  siblings without their data. At a deadline, each unfinished fragment or stream
-  reports its own timeout. A nullable field that several still wait for reports it
-  once.
+  siblings without their data
+  ([#26](https://github.com/kitten/gqqql/issues/26)). At a deadline, each unfinished
+  fragment or stream reports its own timeout. A nullable field that several still
+  wait for reports it once.
+- **Defer around a list.** `rows { id } ... @defer { rows { id price } }` calls the
+  batch resolver or loader of `price` once. gqqql 0.1.1 calls it once per row. Both
+  call it once per row when the `@defer` is inside `rows`.
+- **Limits.** The overlapping fragments of an object arrive with their parent when
+  there are 64 or more of them or when `maxPending` has no room for all of them.
+  gqqql 0.1.1 has no limit of 64 and still defers the ones that fit.
 - **Null conditions.** A variable that supplies null for the `if` of `@skip` or
-  `@include` fails the selection set that holds it. In gqqql 0.1.0 a null counts as
-  false.
+  `@include` fails the selection set that holds it. In gqqql 0.1.1 a null counts as
+  false ([#28](https://github.com/kitten/gqqql/issues/28)).
 - **OneOf variables.** Validation refuses a nullable variable in a `@oneOf` field,
   also when it has a default.
-- **Own arguments.** Rows of a list share one arguments object, as in gqqql 0.1.0.
+- **Own arguments.** Rows of a list share one arguments object, as in gqqql 0.1.1.
   Set `[ownedArguments]: true` on a request, with the symbol from
   `/execution/internal`, to give each resolver call its own. Values that come from
   variables and defaults stay shared, as in GraphQL.js.
@@ -91,6 +92,7 @@ if (Symbol.asyncIterator in result) {
 
 The number after `fork` counts releases on the same upstream version.
 
+- `0.1.1-fork.1` takes in gqqql 0.1.1, except for its `@defer` change.
 - `0.1.0-fork.3` fails on a null condition also when a resolver has read the selection
   first, and makes `ownedArguments` cheaper.
 - `0.1.0-fork.2` adds everything from null conditions to rule errors above.
