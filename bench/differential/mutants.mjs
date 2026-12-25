@@ -157,8 +157,8 @@ export const surfaceMutants = [
     id: 'subscription-reuse-setup-root-for-events',
     suite: 'subscription.test.ts',
     file: 'packages/execution/src/execute.ts',
-    find: `                ).runSubscriptionEvent(event, eventFields);`,
-    replace: `                ).runSubscriptionEvent(request.root, eventFields);`,
+    find: `).runSubscriptionEvent(event, eventFields);`,
+    replace: `).runSubscriptionEvent(request.root, eventFields);`,
   },
   {
     id: 'subscription-close-after-first-event',

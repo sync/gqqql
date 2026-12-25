@@ -1,4 +1,4 @@
-import type * as GraphQL from 'graphql';
+import * as GraphQL from 'graphql';
 import type * as CommonJS from 'graphql' with { 'resolution-mode': 'require' };
 import type { Lexer } from 'graphql/language/lexer.js';
 import type { DocumentNode } from 'graphql/language/ast';
@@ -41,3 +41,75 @@ interface ConsumerInfo extends GraphQL.GraphQLResolveInfo {
 export const resolver: GraphQL.GraphQLFieldResolver<unknown, unknown, unknown, Promise<number[]>> =
   (_source, _args, _context, info: ConsumerInfo) =>
     info.getAsyncHelpers().promiseAll([1, Promise.resolve(2)]);
+
+const { getNullableType, isListType, isNonNullType } = GraphQL;
+
+export const nullableInput = (type: GraphQL.GraphQLInputType): GraphQL.GraphQLNullableInputType =>
+  getNullableType(type);
+export const nullableOutput = (type: GraphQL.GraphQLOutputType): GraphQL.GraphQLNullableOutputType =>
+  getNullableType(type);
+
+export function listFirstInput(type: GraphQL.GraphQLInputType): GraphQL.GraphQLInputType {
+  if (isListType(type)) return type.ofType;
+  if (isNonNullType(type)) return type.ofType satisfies GraphQL.GraphQLNullableInputType;
+  return type satisfies GraphQL.GraphQLNamedInputType;
+}
+
+export function listFirstOutput(type: GraphQL.GraphQLOutputType): GraphQL.GraphQLOutputType {
+  if (isListType(type)) return type.ofType;
+  if (isNonNullType(type)) return type.ofType satisfies GraphQL.GraphQLNullableOutputType;
+  return type satisfies GraphQL.GraphQLNamedOutputType;
+}
+
+export function nonNullFirstInput(type: GraphQL.GraphQLInputType): GraphQL.GraphQLInputType {
+  if (isNonNullType(type)) return type.ofType satisfies GraphQL.GraphQLNullableInputType;
+  if (isListType(type)) return type.ofType;
+  return type satisfies GraphQL.GraphQLNamedInputType;
+}
+
+export function nonNullFirstOutput(type: GraphQL.GraphQLOutputType): GraphQL.GraphQLOutputType {
+  if (isNonNullType(type)) return type.ofType satisfies GraphQL.GraphQLNullableOutputType;
+  if (isListType(type)) return type.ofType;
+  return type satisfies GraphQL.GraphQLNamedOutputType;
+}
+
+declare const maybeInput: GraphQL.GraphQLInputType | null | undefined;
+declare const maybeOutput: GraphQL.GraphQLOutputType | null | undefined;
+const nullableMaybeInput = getNullableType(maybeInput);
+const nullableMaybeOutput = getNullableType(maybeOutput);
+export type MaybeInput = Assignable<
+  GraphQL.GraphQLNullableInputType | undefined,
+  typeof nullableMaybeInput
+>;
+export type MaybeOutput = Assignable<
+  GraphQL.GraphQLNullableOutputType | undefined,
+  typeof nullableMaybeOutput
+>;
+export type MissingInput = Assignable<typeof nullableMaybeInput, undefined>;
+export type MissingOutput = Assignable<typeof nullableMaybeOutput, undefined>;
+export const fromNull: undefined = getNullableType(null);
+export const fromUndefined: undefined = getNullableType(undefined);
+
+const list = new GraphQL.GraphQLList(new GraphQL.GraphQLNonNull(GraphQL.GraphQLID));
+export const unchanged: typeof list = getNullableType(list);
+export const unwrapped: typeof list = getNullableType(new GraphQL.GraphQLNonNull(list));
+
+const requiredString = new GraphQL.GraphQLNonNull(GraphQL.GraphQLString);
+export const explicitScalar: typeof GraphQL.GraphQLString =
+  getNullableType<typeof GraphQL.GraphQLString>(requiredString);
+
+export function unwrapNullable<T extends GraphQL.GraphQLNullableType>(
+  type: T | GraphQL.GraphQLNonNull<T>,
+): T {
+  return getNullableType(type);
+}
+
+type SubscriptionSteps = Pick<typeof GraphQL,
+  'validateSubscriptionArgs' | 'createSourceEventStream' | 'executeSubscriptionEvent'>;
+export type SubscriptionEntries = [
+  Assignable<SubscriptionSteps, typeof CommonJS>,
+  Assignable<SubscriptionSteps, typeof import('graphql/execution')>,
+  Assignable<SubscriptionSteps, typeof import('graphql/execution/execute.js')>,
+  Assignable<GraphQL.ValidatedSubscriptionArgs, import('graphql/execution/ExecutionArgs').ValidatedSubscriptionArgs>,
+  Assignable<GraphQL.SubscriptionOperationDefinitionNode, GraphQL.ValidatedSubscriptionArgs['operation']>,
+];

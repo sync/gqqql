@@ -13,6 +13,25 @@ const scalars = [
   [g.GraphQLInt, -2, 'IntValue'],
 ];
 
+const defaults = {
+  enum: {
+    type: new g.GraphQLEnumType({ name: 'Shade', values: { DARK: { value: 7 } } }),
+    value: 'DARK', source: 'DARK', expected: 7,
+  },
+  scalar: {
+    type: new g.GraphQLScalarType({
+      name: 'Token',
+      coerceInputValue: value => 'input:' + value,
+      coerceInputLiteral: node => 'literal:' + node.value,
+      coerceOutputValue: value => 'output:' + value,
+    }),
+    value: 'x', source: '"x"', expected: 'input:x', fromLiteral: 'literal:x',
+  },
+  boolean: { type: g.GraphQLBoolean, value: false, source: 'false', expected: false },
+  integer: { type: g.GraphQLInt, value: 0, source: '0', expected: 0 },
+  string: { type: g.GraphQLString, value: '', source: '""', expected: '' },
+};
+
 export function shimValueProperties({ property }) {
   property({
     name: 'shim typed literals',
@@ -159,6 +178,277 @@ export function shimValueProperties({ property }) {
       observe('invalid', errors.length);
       assert.ok(errors[0] instanceof g.GraphQLError);
       assert.throws(() => g.getArgumentValues(field, node, {}), g.GraphQLError);
+    },
+  });
+
+  property({
+    name: 'shim programmatic defaults',
+    states: ['printed', 'argument', 'directive', 'execution'],
+    ...matrix({
+      kind: Object.keys(defaults),
+      form: ['value', 'literal'],
+      schemaMode: ['original', 'rebuilt', 'extended'],
+      input: ['omitted', 'absent variable', 'null'],
+    }),
+    draws: 0,
+    predicate({ kind, form, schemaMode, input }, observe) {
+      const { type, value, source, expected, fromLiteral = expected } = defaults[kind];
+      const fallback = form === 'value' ? { value } : { literal: g.parseConstValue(source) };
+      const args = { x: { type, default: fallback } };
+      const tag = new g.GraphQLDirective({ name: 'tag', locations: [g.DirectiveLocation.FIELD], args });
+      const query = new g.GraphQLObjectType({
+        name: 'Query',
+        fields: { find: { type: g.GraphQLString, args, resolve: (_, args) => JSON.stringify(args.x) } },
+      });
+      let schema = new g.GraphQLSchema({ query, directives: [tag] });
+      if (schemaMode === 'rebuilt') schema = new g.GraphQLSchema(schema.toConfig());
+      if (schemaMode === 'extended')
+        schema = g.extendSchema(schema, g.parse('extend type Query { other: String }'));
+
+      const printed = g.printSchema(schema);
+      observe('printed', printed);
+      assert.ok(printed.includes('find(x: ' + type.name + ' = ' + source + ')'));
+      const variable = input === 'absent variable';
+      const signature = variable ? '($x: ' + type.name + ')' : '';
+      const arg = variable ? '(x: $x)' : input === 'null' ? '(x: null)' : '';
+      const document = g.parse('query' + signature + ' { find' + arg + ' @tag' + arg + ' }');
+      const node = document.definitions[0].selectionSet.selections[0];
+      const x = input === 'null' ? null : form === 'value' ? expected : fromLiteral;
+      const field = schema.getQueryType().getFields().find;
+      const argument = g.getArgumentValues(field, node, {});
+      observe('argument', argument.x);
+      assert.deepEqual({ ...argument }, { x });
+      const directive = g.getDirectiveValues(schema.getDirective('tag'), node, {});
+      observe('directive', directive?.x);
+      assert.deepEqual({ ...directive }, { x });
+      const result = g.executeSync({ schema, document });
+      observe('execution', result.data?.find);
+      assert.equal(result.errors, undefined);
+      assert.equal(result.data.find, JSON.stringify(x));
+    },
+  });
+
+  property({
+    name: 'shim composite defaults',
+    states: ['argument', 'directive', 'execution', 'calls'],
+    ...matrix({
+      container: ['array', 'set', 'generator'],
+      schemaMode: ['original', 'rebuilt', 'extended'],
+      printable: [true, false],
+    }),
+    draws: 0,
+    predicate({ container, schemaMode, printable }, observe) {
+      let calls = 0;
+      const token = new g.GraphQLScalarType({
+        name: 'Token',
+        coerceInputValue(input) {
+          calls++;
+          return String(input);
+        },
+      });
+      const filter = new g.GraphQLInputObjectType({
+        name: 'Filter',
+        fields: {
+          optional: { type: g.GraphQLInt },
+          list: { type: new g.GraphQLList(defaults.enum.type) },
+          token: { type: token },
+          zero: { type: g.GraphQLFloat },
+        },
+      });
+      function argument() {
+        const list = container === 'array' ? ['DARK'] : new Set(['DARK']);
+        const value = {
+          optional: undefined,
+          unknown: undefined,
+          list: container === 'generator' ? list.values() : list,
+          token: printable ? 't' : Symbol('t'),
+          zero: -0,
+        };
+        return { x: { type: filter, default: { value }, defaultValue: { optional: 2 } } };
+      }
+      const tag = new g.GraphQLDirective({
+        name: 'tag', locations: [g.DirectiveLocation.FIELD], args: argument(),
+      });
+      const query = new g.GraphQLObjectType({
+        name: 'Query',
+        fields: {
+          find: {
+            type: g.GraphQLBoolean,
+            args: argument(),
+            resolve: (_, { x }) => Object.is(x.zero, -0) && x.list[0] === 7 &&
+              x.token === (printable ? 't' : 'Symbol(t)') && !Object.hasOwn(x, 'optional'),
+          },
+        },
+      });
+      let schema = new g.GraphQLSchema({ query, directives: [tag] });
+      if (schemaMode === 'rebuilt') schema = new g.GraphQLSchema(schema.toConfig());
+      if (schemaMode === 'extended')
+        schema = g.extendSchema(schema, g.parse('extend type Query { other: String }'));
+      const expected = { list: [7], token: printable ? 't' : 'Symbol(t)', zero: -0 };
+      const document = g.parse('{ find @tag }');
+      const node = document.definitions[0].selectionSet.selections[0];
+      const field = schema.getQueryType().getFields().find;
+      for (let i = 0; i < 2; i++) {
+        let x;
+        assert.doesNotThrow(() => { x = g.getArgumentValues(field, node).x; });
+        observe('argument', x);
+        assert.deepEqual({ ...x }, expected);
+        const directive = g.getDirectiveValues(schema.getDirective('tag'), node);
+        observe('directive', directive?.x);
+        assert.deepEqual({ ...directive?.x }, expected);
+        const result = g.executeSync({ schema, document });
+        observe('execution', result.data?.find);
+        assert.equal(result.errors, undefined);
+        assert.equal(result.data.find, true);
+        observe('calls', calls);
+        assert.equal(calls, 4);
+      }
+      if (printable) assert.ok(g.printSchema(schema).includes('list: [DARK]'));
+      else assert.throws(() => g.printSchema(schema), /Invalid default value/);
+    },
+  });
+
+  property({
+    name: 'shim default histories',
+    states: ['printed', 'standalone', 'executed', 'hooks'],
+    ...matrix({
+      source: ['null', '[1, 2]', '"printed"'],
+      form: ['value', 'literal'],
+      shape: ['scalar', 'singleton', 'list'],
+      order: ['ESESP', 'SSEEP', 'PSEES', 'VEPSS'],
+    }),
+    draws: 0,
+    predicate({ source, form, shape, order }, observe) {
+      const calls = [];
+      const token = new g.GraphQLScalarType({
+        name: 'Token',
+        coerceInputValue: raw => calls.push('input:' + raw),
+        coerceInputLiteral: node => calls.push('literal:' + node.value),
+        valueToLiteral(raw) {
+          prints++;
+          assert.equal(raw, 'x');
+          return g.parseConstValue(source);
+        },
+      });
+      let prints = 0;
+      const type = shape === 'scalar' ? token : new g.GraphQLList(new g.GraphQLNonNull(token));
+      const list = shape === 'list';
+      const fallback = form === 'value'
+        ? { value: list ? ['x'] : 'x' }
+        : { literal: g.parseConstValue(list ? '["x"]' : '"x"') };
+      const query = new g.GraphQLObjectType({
+        name: 'Query',
+        fields: { find: {
+          type: g.GraphQLString,
+          args: { x: { type, default: fallback } },
+          resolve: (_, { x }) => JSON.stringify(x),
+        } },
+      });
+      const schema = new g.GraphQLSchema({ query });
+      const document = g.parse('{ find }');
+      const field = query.getFields().find;
+      const node = document.definitions[0].selectionSet.selections[0];
+      let validated = false;
+      let runtime;
+      let printed = false;
+      for (const action of order) {
+        if (action === 'V' || action === 'E') validated = true;
+        if (action === 'P') {
+          printed = true;
+          const leaf = form === 'value' ? source : '"x"';
+          const sdl = g.printSchema(schema);
+          observe('printed', sdl);
+          assert.ok(sdl.includes(' = ' + (list ? '[' + leaf + ']' : leaf) + '): String'));
+        } else if (action === 'V') {
+          assert.deepEqual(g.validateSchema(schema), []);
+        } else {
+          runtime ??= validated ? 2 : 1;
+          const expected = shape === 'scalar' ? runtime : [runtime];
+          if (action === 'S') {
+            const args = g.getArgumentValues(field, node);
+            observe('standalone', args.x);
+            assert.deepEqual(args.x, expected);
+          } else {
+            const result = g.executeSync({ schema, document });
+            observe('executed', result.data?.find);
+            assert.equal(result.errors, undefined);
+            assert.equal(result.data.find, JSON.stringify(expected));
+          }
+        }
+        observe('hooks', [action, calls.length, prints]);
+        const count = Number(validated) + Number(runtime !== undefined);
+        assert.deepEqual(calls, Array(count).fill(form === 'value' ? 'input:x' : 'literal:x'));
+        assert.equal(prints, Number(printed && form === 'value'));
+      }
+    },
+  });
+
+  property({
+    name: 'shim default list positions',
+    states: ['standalone', 'executed', 'printed'],
+    ...matrix({ position: [0, 1, 2], absent: ['undefined', 'hole', 'null'] }),
+    draws: 0,
+    predicate({ position, absent }, observe) {
+      const value = [1, 2, 3];
+      const expected = [...value];
+      expected[position] = null;
+      if (absent === 'hole') delete value[position];
+      else value[position] = absent === 'undefined' ? undefined : null;
+      const args = { x: { type: new g.GraphQLList(g.GraphQLInt), default: { value } } };
+      const query = new g.GraphQLObjectType({
+        name: 'Query',
+        fields: { find: { type: g.GraphQLString, args, resolve: (_, { x }) => JSON.stringify(x) } },
+      });
+      const schema = new g.GraphQLSchema({ query });
+      const document = g.parse('{ find }');
+      const node = document.definitions[0].selectionSet.selections[0];
+      const actual = g.getArgumentValues(query.getFields().find, node);
+      observe('standalone', actual.x);
+      assert.deepEqual(actual.x, expected);
+      const result = g.executeSync({ schema, document });
+      observe('executed', result.data?.find);
+      assert.equal(result.data.find, JSON.stringify(expected));
+      const sdl = g.printSchema(schema);
+      observe('printed', sdl);
+      assert.ok(sdl.includes(' = ' + JSON.stringify(expected).replaceAll(',', ', ') + ')'));
+    },
+  });
+
+  property({
+    name: 'shim invalid defaults',
+    states: ['argument', 'directive'],
+    ...matrix({
+      form: ['value', 'literal'],
+      invalid: ['required', 'unknown', 'empty', 'multiple', 'null'],
+    }),
+    draws: 0,
+    predicate({ form, invalid }, observe) {
+      const type = new g.GraphQLInputObjectType({
+        name: 'Options',
+        isOneOf: invalid !== 'required' && invalid !== 'unknown',
+        fields: {
+          a: { type: invalid === 'required' ? new g.GraphQLNonNull(g.GraphQLInt) : g.GraphQLInt },
+          b: { type: g.GraphQLInt },
+        },
+      });
+      const [value, source] = {
+        required: [{ b: 1 }, '{ b: 1 }'],
+        unknown: [{ c: 1 }, '{ c: 1 }'],
+        empty: [{}, '{}'],
+        multiple: [{ a: 1, b: 2 }, '{ a: 1, b: 2 }'],
+        null: [{ a: null }, '{ a: null }'],
+      }[invalid];
+      const fallback = form === 'value' ? { value } : { literal: g.parseConstValue(source) };
+      const args = { x: { type, default: fallback } };
+      const query = new g.GraphQLObjectType({
+        name: 'Query', fields: { find: { type: g.GraphQLInt, args } },
+      });
+      const tag = new g.GraphQLDirective({ name: 'tag', locations: ['FIELD'], args });
+      const node = g.parse('{ find @tag }').definitions[0].selectionSet.selections[0];
+      assert.throws(() => g.getArgumentValues(query.getFields().find, node));
+      observe('argument', invalid);
+      assert.throws(() => g.getDirectiveValues(tag, node));
+      observe('directive', invalid);
     },
   });
 }

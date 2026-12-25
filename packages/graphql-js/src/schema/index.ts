@@ -3,7 +3,6 @@ import {
   extendSchema as extendNativeSchema,
   schemaFromIntrospection,
   schemaFromSDL,
-  validateSchema as validateNativeSchema,
   type IntrospectionResult,
 } from '@gqqql/schema';
 import {
@@ -16,7 +15,13 @@ import { Source, toNativeDocument, type DocumentNode } from '../language/index';
 import { rethrowSyntaxError } from '../language/syntax';
 import { fromErrorRecord, GraphQLError } from '../error';
 import { parseSchemaExtension } from '@gqqql/schema-parser';
-import { GraphQLSchema, toNativeSchema, wrapExtendedSchema, wrapSchema } from './schema';
+import {
+  checkedSchema,
+  GraphQLSchema,
+  toNativeSchema,
+  wrapBuiltSchema,
+  wrapExtendedSchema,
+} from './schema';
 import { specifiedDirectives } from './builtins';
 
 export {
@@ -180,7 +185,7 @@ export function buildSchema(
   }
   const schema = schemaFromSDL(document);
   assertBuild(schema, options);
-  return wrapSchema(schema);
+  return wrapBuiltSchema(schema, options?.assumeValid);
 }
 
 /** Builds a schema from a parsed SDL document. */
@@ -190,7 +195,7 @@ export function buildASTSchema(
 ): GraphQLSchema {
   const schema = schemaFromSDL(schemaDocument(document));
   assertBuild(schema, options);
-  return wrapSchema(schema);
+  return wrapBuiltSchema(schema, options?.assumeValid);
 }
 
 /** Returns a schema with definitions and extensions from an SDL document. */
@@ -205,7 +210,9 @@ export function extendSchema(
   const before = toNativeSchema(schema);
   const native = extendNativeSchema(before, extension);
   assertBuild(native, options);
-  if (native.directives === before.directives) return wrapExtendedSchema(native, schema);
+  if (native.directives === before.directives) {
+    return wrapExtendedSchema(native, schema, options?.assumeValid ?? false);
+  }
 
   const names = new Set(before.directives.keys());
   for (const definition of extension.definitions) {
@@ -214,7 +221,11 @@ export function extendSchema(
     }
   }
 
-  return wrapExtendedSchema(selectDirectives(native, [...names]), schema);
+  return wrapExtendedSchema(
+    selectDirectives(native, [...names]),
+    schema,
+    options?.assumeValid ?? false,
+  );
 }
 
 /** Renders a schema as GraphQL SDL. */
@@ -245,7 +256,7 @@ export function buildClientSchema(
   }
   const native = schemaFromIntrospection(introspection);
   assertBuild(native, options);
-  return wrapSchema(native);
+  return wrapBuiltSchema(native, options?.assumeValid);
 }
 
 export type { IntrospectionOptions };
@@ -260,7 +271,10 @@ export function introspectionFromSchema(
 
 /** Returns the errors found in a schema. */
 export function validateSchema(schema: GraphQLSchema) {
-  return validateNativeSchema(toNativeSchema(schema)).map(error => fromErrorRecord(error));
+  const errors: GraphQLError[] = [];
+  const native = GraphQLSchema.native(schema, errors);
+  checkedSchema(schema, native, errors);
+  return errors;
 }
 
 /** Returns build errors for an SDL document or schema extension. */
@@ -289,7 +303,7 @@ export function assertValidSDLExtension(document: DocumentNode, schema: GraphQLS
 
 /** Throws a GraphQL error if schema validation fails. */
 export function assertValidSchema(schema: GraphQLSchema): void {
-  const errors = validateNativeSchema(toNativeSchema(schema));
+  const errors = validateSchema(schema);
   if (errors.length) throw new GraphQLError(errors.map(error => error.message).join('\n\n'));
 }
 

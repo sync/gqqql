@@ -78,7 +78,14 @@ its schema-extension definition check has only unspecified counter-vectors.
 The introspection report leaves two older-profile checks untested. Coercion
 checks that require an integrated validation step have no cases in the
 unvalidated coercion profile. Execution has no extension payload cases,
-and the propagation-off fixture requires a capability outside LLP 0009.
+and native execution keeps ordinary propagation. Before publishing reports,
+[check the built shim](../verification/subscription-propagation.mjs) separately.
+Wrap the pinned `noPropagation` selection in one opted-in subscription field.
+Remove only that field from resolver and error paths and response data.
+Grade all 51 synchronous outcome combinations with the kit normalizer and
+TLA+ reference. Allow only the same `errorLocationsPresent` advisory.
+Require a negative control that bubbles a required field error to the root.
+Keep the native capability list and trusted report comparison unchanged.
 Error location shape and accuracy have no cases because ordinary execution
 errors omit locations (LLP 0000).
 

@@ -152,6 +152,13 @@ Decided: native AST nodes use plain records:
   node kind has a fixed public shape, created once with all fields.
   Keep the standard executable document's sighting slot private. It is
   not an own property exposed to reflection or copying (LLP 0009).
+- The printer may associate a lazy rendering function with a fresh scalar
+  occurrence it creates for a programmatic schema. Key the association
+  weakly by that occurrence. Never register a borrowed or shared record.
+  Limit the lookup to empty strings and integer `-0`, the two values
+  the factory creates. Unregistered occurrences print as written.
+  Only rendering calls the function. Its result can have a different
+  shape without changing the input that coercion sees.
 - Kinds are small numeric tags; there is no string `Kind` enum.
 - Names, aliases and type names are plain strings, not `NameNode` wrappers.
   Selections, arguments, directives and variable definitions are always

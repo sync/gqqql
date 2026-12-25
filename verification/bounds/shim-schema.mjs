@@ -57,6 +57,41 @@ function programmatic(n, reverse) {
 
 export function shimSchemaProperties({ property }) {
   property({
+    name: 'shim field policy rebuilds',
+    states: ['policy', 'extension'],
+    ...matrix({ route: ['refresh', 'sort', 'refresh-sort'], explicit: [false, true] }),
+    draws: 0,
+    predicate({ route, explicit }, observe) {
+      const api = createGraphQL();
+      const fieldPolicies = {
+        'A.find': { costWeight: 10, pagination: { sizeArgument: 'n', maxSize: 4 }, bulkIds: { argument: 'ids', maxIds: 3 } },
+        'B.find': { costWeight: 2 },
+        ...(explicit && { 'Query.find': { costWeight: 7 } }),
+      };
+      const field = 'find(n: Int = 1, ids: [ID!]): Int';
+      const base = api.schemaFromSDL(`
+        interface A { ${field} }
+        interface B { ${field} }
+        type Query implements A { ${field} }
+      `, { fieldPolicies });
+      let schema = g.wrapSchema(base);
+      if (route.includes('refresh')) {
+        schema.getQueryType().getFields().find.args[0].default = { value: 2 };
+        assert.deepEqual(g.validateSchema(schema), []);
+      }
+      if (route.includes('sort')) schema = g.lexicographicSortSchema(schema);
+      const native = g.toNativeSchema(schema);
+      const policy = fieldPolicies[explicit ? 'Query.find' : 'A.find'];
+      observe('policy', native.fieldPolicies?.['Query.find']?.costWeight);
+      assert.deepEqual(native.fieldPolicies?.['Query.find'], policy);
+      const extend = () => api.extendSchema(native, 'extend type Query implements B');
+      if (explicit) assert.deepEqual(extend().fieldPolicies['Query.find'], policy);
+      else assert.throws(extend, /Multiple interface field policies/);
+      observe('extension', explicit);
+    },
+  });
+
+  property({
     name: 'shim programmatic graph',
     states: ['identity', 'sorted', 'execution'],
     examples: [

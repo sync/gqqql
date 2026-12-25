@@ -16,6 +16,7 @@ export interface ExpansionLimits {
 }
 export const operationCost = Symbol.for('gqqql.execution.operationCost');
 export const defaultMethod = Symbol.for('gqqql.execution.defaultMethod');
+export const disableErrorPropagation = Symbol.for('gqqql.execution.disableErrorPropagation');
 export const returnedErrors = Symbol.for('gqqql.execution.returnedErrors');
 export const validatedDocument = Symbol.for('gqqql.execution.validatedDocument');
 export const directResolver = Symbol.for('gqqql.execution.directResolver');
@@ -47,6 +48,7 @@ export interface ExecutionIntegrationOptions<Context = unknown>
   [operationCost]?: number;
   readonly [defaultMethod]?: MethodAdapter<Context>;
   readonly [directResolver]?: Readonly<Record<string, DirectColumnBinder<Context>>>;
+  readonly [disableErrorPropagation]?: boolean;
   readonly [returnedErrors]?: boolean;
   readonly [validatedDocument]?: boolean;
 }

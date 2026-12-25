@@ -1,6 +1,6 @@
 {
   "name": "@gqqql/values",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Native GraphQL input, variable, argument and scalar coercion plans",
   "license": "MIT",
   "type": "module",

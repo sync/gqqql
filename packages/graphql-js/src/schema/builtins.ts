@@ -40,7 +40,13 @@ function scalar(name: string) {
   return new GraphQLScalarType({
     name,
     coerceOutputValue,
-    coerceInputValue: value => result(input.coerceInput(value)),
+    coerceInputValue(value) {
+      if (typeof value === 'bigint' && (name === 'Int' || name === 'Float')) {
+        const number = Number(value);
+        if (Number.isFinite(number) && BigInt(number) === value) value = number;
+      }
+      return result(input.coerceInput(value));
+    },
     coerceInputLiteral: node => result(input.coerceLiteral(toNativeNode(node))),
   });
 }

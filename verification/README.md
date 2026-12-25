@@ -46,6 +46,11 @@ explains which checks have no applicable cases.
 | Values passed to resolvers | [Input coercion](reports/coerce.json) |
 | Responses, errors and subscriptions | [Execution](reports/execution.json) |
 
+The [shim subscription check](subscription-propagation.mjs) runs before
+reports are replaced. It compares 51 synchronous outcome combinations for
+`noPropagation` with the pinned reference. The native execution report
+continues to skip that experimental option.
+
 ## Other checks
 
 The [published examples](spec-examples/README.md) pair each numbered block

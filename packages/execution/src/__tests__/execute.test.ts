@@ -2030,11 +2030,14 @@ it('finishes a mutation subtree before starting the next root field', async () =
 it('executes subscription events concurrently and delivers in source order', async () => {
   const first = deferredPromise<string>();
   const secondStarted = deferredPromise<void>();
+  const context = Object.freeze({});
   const stream = await subscribe({
+    context,
     schema,
     document: parse('subscription { item { label } }'),
     subscribeResolvers: {
-      'Subscription.item': async function* (_source, _args, _context, field) {
+      'Subscription.item': async function* (_source, _args, current, field) {
+        expect(current).toBe(context);
         expect(Object.keys(field)).toEqual([]);
         const readPath = field.path;
         expect(readPath()).toEqual(['item']);
@@ -2044,7 +2047,8 @@ it('executes subscription events concurrently and delivers in source order', asy
       },
     },
     resolvers: {
-      'Item.label': parent => {
+      'Item.label': (parent, _args, current) => {
+        expect(current).toBe(context);
         if ((parent as { first?: boolean }).first) return first.promise;
         secondStarted.resolve();
         return 'second';
@@ -2059,6 +2063,25 @@ it('executes subscription events concurrently and delivers in source order', asy
   expect(await a).toEqual({ done: false, value: { data: { item: { label: 'first' } } } });
   expect(await b).toEqual({ done: false, value: { data: { item: { label: 'second' } } } });
   expect(await stream.next()).toEqual({ done: true, value: undefined });
+});
+
+it('keeps standard native propagation for a similarly named application directive', async () => {
+  const stream = await subscribe({
+    schema: buildTestSchema(`
+      directive @experimental_disableErrorPropagation on SUBSCRIPTION
+      type Query { n: Int }
+      type Subscription { n: Int! }
+    `),
+    document: parse('subscription @experimental_disableErrorPropagation { n }'),
+    subscribeResolvers: {
+      'Subscription.n': async function* () {
+        yield { n: null };
+      },
+    },
+  });
+  if (!('next' in stream)) throw new Error('Expected a subscription stream');
+  expect((await stream.next()).value).toMatchObject({ data: null, errors: [{ path: ['n'] }] });
+  await stream.return?.();
 });
 
 it('collects subscription fields separately for streams with different variables', async () => {

@@ -1,4 +1,10 @@
-export { executeValidated, prepareTrustedOperation, subscribeWithEventSchema } from './execute';
+export {
+  prepareSplitSubscription,
+  type SplitSubscription,
+  executeValidated,
+  prepareTrustedOperation,
+  subscribeWithEventSchema,
+} from './execute';
 export { normalizeIncrementalOptions } from './incremental';
 export {
   ExecutionDeadline,
@@ -15,6 +21,7 @@ export {
   operationCost,
   defaultMethod,
   directResolver,
+  disableErrorPropagation,
   returnedErrors,
   validatedDocument,
   type DirectColumnAccessor,

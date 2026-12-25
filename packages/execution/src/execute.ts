@@ -79,12 +79,7 @@ import {
   type ResolverRegistry,
 } from './resolvers';
 import type { ExecutionResult, GraphQLResult, IncrementalPayload, RequestError } from './response';
-import {
-  isSourceStream,
-  responseStream,
-  type AbortSource,
-  type StreamCancellation,
-} from './stream';
+import { isSourceStream, responseStream, type AbortSource } from './stream';
 import { IndexedResolverView } from './indexed-resolver-view';
 import {
   deadlineError,
@@ -770,34 +765,21 @@ export function executeIncrementally<Context>(
 /** An async iterator of subscription results or an error from setup. */
 export type SubscriptionResult = AsyncIterableIterator<ExecutionResult> | RequestError;
 
-function prepareSubscription<Context>(
-  request: ExecutionRequest<Context>,
-  eventSchema: Schema,
-  onSourceOpen?: () => void,
-): PromiseOrValue<
-  | RequestError
-  | {
-      source: AsyncIterable<unknown>;
-      execute: (
-        source: unknown,
-        cancellation: StreamCancellation,
-        deadline?: number,
-      ) => PromiseOrValue<ExecutionResult>;
-    }
-> {
-  const asyncLists = schemaProfile(eventSchema)?.incrementalDelivery === true;
-  const sourceFailure = (cause: unknown): RequestError =>
-    requestError([{ message: message(cause), cause }]);
-  const subscriptionAborted = (): RequestError => ({
+function subscriptionAborted(signal?: AbortSignal): RequestError {
+  return {
     errors: [
       markSafeError(
         formatError({
           message: 'Subscription was aborted.',
-          cause: request.signal?.aborted ? request.signal.reason : undefined,
+          cause: signal?.aborted ? signal.reason : undefined,
         }),
       ),
     ],
-  });
+  };
+}
+
+function prepareSubscription<Context>(request: ExecutionRequest<Context>, eventSchema: Schema) {
+  const asyncLists = schemaProfile(eventSchema)?.incrementalDelivery === true;
   const deadline = subscriptionDeadline(request);
   let prepared: ReturnType<typeof prepareEventOperation<Context>>;
   let fields: readonly FieldPlan[];
@@ -831,20 +813,33 @@ function prepareSubscription<Context>(
       undefined,
       stopped,
     );
-    if (stopReason === 'abort') return subscriptionAborted();
+    if (stopReason === 'abort') return subscriptionAborted(request.signal);
     if (stopReason === 'timeout') return { errors: [deadlineError] };
     if (fields.length !== 1 || fields[0].coordinate === undefined) {
       throw requestProblem('A subscription must select exactly one non-meta root field.');
     }
   } catch (error) {
-    if (error === requestAborted) return subscriptionAborted();
+    if (error === requestAborted) return subscriptionAborted(request.signal);
     if (error === inputDeadlineExceeded) return { errors: [deadlineError] };
     if (error instanceof FragmentArgumentError) return requestError([error.error]);
     if (!isRequestProblem(error)) throw error;
     return requestError([error]);
   }
+
   const { operation, variables, coercion } = prepared;
-  const inlineEvents = asyncLists && operation.delivery === true;
+  return { operation, variables, coercion, fields, asyncLists, eventSchema, deadline };
+}
+
+type PreparedSubscription = Exclude<ReturnType<typeof prepareSubscription>, RequestError>;
+
+function openSource<Context>(
+  request: ExecutionRequest<Context>,
+  prepared: PreparedSubscription,
+  onSourceOpen?: () => void,
+): PromiseOrValue<{ source: AsyncIterable<unknown> } | RequestError> {
+  const { operation, variables, coercion, fields, deadline } = prepared;
+  const sourceFailure = (cause: unknown): RequestError =>
+    requestError([{ message: message(cause), cause }]);
   const field = fields[0];
   if (deadline !== undefined && deadlinePassed(deadline)) return { errors: [deadlineError] };
 
@@ -874,69 +869,13 @@ function prepareSubscription<Context>(
         throw new TypeError('The subscription source must return an async iterable.');
       }
 
-      const bindings = operation.bindings;
-      const rootGroup = bindings
-        ? { type: operation.rootType, fields, others: undefined }
-        : undefined;
-      const rootFieldVars = bindings?.fields.get(field);
-      const rootChildEntries = field.children ? bindings?.scopes.get(field.children) : undefined;
-      let activeEvents = 0;
-      const releaseEventBindings = () => {
-        if (--activeEvents !== 0 || !bindings) return;
-
-        const scopes: typeof bindings.scopes = new WeakMap();
-        const boundFields: typeof bindings.fields = new WeakMap();
-        if (rootFieldVars) boundFields.set(field, rootFieldVars);
-        if (field.children && rootChildEntries) scopes.set(field.children, rootChildEntries);
-        bindings.scopes = scopes;
-        bindings.fields = boundFields;
-      };
-      let collected: CollectedFields | undefined;
-      return {
-        source,
-        execute: (event: unknown, cancellation: StreamCancellation, deadline?: number) => {
-          const eventFields = rootGroup
-            ? new Map([[operation.root, rootGroup]])
-            : (collected ??= new Map());
-          if (bindings) activeEvents++;
-          try {
-            const outcome = inlineEvents
-              ? new IncrementalDelivery(
-                  operation,
-                  request,
-                  variables,
-                  coercion,
-                  true,
-                  deadline,
-                  cancellation,
-                  undefined,
-                  eventSchema,
-                ).runSubscriptionEvent(event, eventFields)
-              : new Engine(
-                  operation,
-                  request,
-                  variables,
-                  coercion,
-                  deadline,
-                  cancellation,
-                  asyncLists,
-                ).runSubscriptionEvent(event, eventFields);
-            if (!bindings) return outcome;
-            if (pending(outcome)) return Promise.resolve(outcome).finally(releaseEventBindings);
-            releaseEventBindings();
-            return outcome;
-          } catch (cause) {
-            if (bindings) releaseEventBindings();
-            throw cause;
-          }
-        },
-      };
+      return { source };
     } catch (cause) {
       return sourceFailure(cause);
     }
   };
   try {
-    if (signal?.aborted) return subscriptionAborted();
+    if (signal?.aborted) return subscriptionAborted(signal);
     const resolve =
       lookup(request.subscribeResolvers, field.coordinate!) ??
       request.fallbackSubscribeResolver ??
@@ -946,6 +885,141 @@ function prepareSubscription<Context>(
   } catch (cause) {
     return sourceFailure(cause);
   }
+}
+
+function eventExecutor<Context>(
+  prepared: PreparedSubscription,
+  original: ExecutionRequest<Context>,
+) {
+  const { operation, variables, coercion, fields, asyncLists, eventSchema } = prepared;
+  const inlineEvents = asyncLists && operation.delivery === true;
+  const field = fields[0];
+  const bindings = operation.bindings;
+  const rootGroup = bindings ? { type: operation.rootType, fields, others: undefined } : undefined;
+  const rootFieldVars = bindings?.fields.get(field);
+  const rootChildEntries = field.children ? bindings?.scopes.get(field.children) : undefined;
+  let activeEvents = 0;
+  const releaseEventBindings = () => {
+    if (--activeEvents !== 0 || !bindings) return;
+
+    const scopes: typeof bindings.scopes = new WeakMap();
+    const boundFields: typeof bindings.fields = new WeakMap();
+    if (rootFieldVars) boundFields.set(field, rootFieldVars);
+    if (field.children && rootChildEntries) scopes.set(field.children, rootChildEntries);
+    bindings.scopes = scopes;
+    bindings.fields = boundFields;
+  };
+  let collected: CollectedFields | undefined;
+  return (
+    event: unknown,
+    cancellation: AbortSource | undefined,
+    deadline?: number,
+    request = original,
+  ) => {
+    const eventFields = rootGroup
+      ? new Map([[operation.root, rootGroup]])
+      : (collected ??= new Map());
+    if (bindings) activeEvents++;
+    try {
+      const outcome = inlineEvents
+        ? new IncrementalDelivery(
+            operation,
+            request,
+            variables,
+            coercion,
+            true,
+            deadline,
+            cancellation,
+            undefined,
+            eventSchema,
+          ).runSubscriptionEvent(event, eventFields)
+        : new Engine(
+            operation,
+            request,
+            variables,
+            coercion,
+            deadline,
+            cancellation,
+            asyncLists,
+          ).runSubscriptionEvent(event, eventFields);
+      if (!bindings) return outcome;
+      if (pending(outcome)) return Promise.resolve(outcome).finally(releaseEventBindings);
+      releaseEventBindings();
+      return outcome;
+    } catch (cause) {
+      if (bindings) releaseEventBindings();
+      throw cause;
+    }
+  };
+}
+
+// @ref LLP 0011#subscription-boundary
+async function discardLateSource(source: AsyncIterable<unknown>): Promise<void> {
+  try {
+    await source[Symbol.asyncIterator]().return?.();
+  } catch {
+    // NOTE(@kitten): Cancellation already settled the caller's setup result.
+  }
+}
+
+function openSplitSource<Context>(
+  request: ExecutionRequest<Context>,
+  prepared: PreparedSubscription,
+) {
+  normalizeMaxFieldErrors(request.maxFieldErrors);
+  const result = openSource(request, prepared);
+  const parent = request.signal;
+  if (!parent) return result;
+  if (!pending(result)) {
+    if (!parent.aborted) return result;
+    if ('source' in result) void discardLateSource(result.source);
+    return subscriptionAborted(parent);
+  }
+  const signal = AbortSignal.any([parent]);
+  return new Promise<Awaited<typeof result>>((resolve, reject) => {
+    const abort = () => resolve(subscriptionAborted(signal));
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve(result).then(
+      outcome => {
+        signal.removeEventListener('abort', abort);
+        if (!signal.aborted) resolve(outcome);
+        else if ('source' in outcome) void discardLateSource(outcome.source);
+      },
+      error => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+// @ref LLP 0009#subscription-source-failures
+export interface SplitSubscription<Context> {
+  readonly operation: Operation;
+  readonly variables: Arguments;
+  open(
+    request: ExecutionRequest<Context>,
+  ): PromiseOrValue<{ source: AsyncIterable<unknown> } | RequestError>;
+  execute(request: ExecutionRequest<Context>): PromiseOrValue<ExecutionResult>;
+}
+
+export function prepareSplitSubscription<Context>(
+  request: ExecutionRequest<Context>,
+): SplitSubscription<Context> | RequestError {
+  request = withGraph(request);
+  const prepared = prepareSubscription(request, request.schema);
+  if ('errors' in prepared) return prepared;
+  const executeEvent = eventExecutor(prepared, request);
+  return {
+    operation: prepared.operation.operation,
+    variables: prepared.variables,
+    open: source => openSplitSource(source, prepared),
+    execute(event) {
+      normalizeMaxFieldErrors(event.maxFieldErrors);
+      return executeEvent(event.root, event.signal, undefined, event);
+    },
+  };
 }
 
 /** Opens a subscription and executes its selection set for each source event. */
@@ -962,14 +1036,22 @@ export function subscribeWithEventSchema<Context>(
   onSourceOpen?: () => void,
 ): PromiseOrValue<SubscriptionResult> {
   normalizeMaxFieldErrors(request.maxFieldErrors);
-  const result = prepareSubscription(request, eventSchema, onSourceOpen);
+  const prepared = prepareSubscription(request, eventSchema);
+  if ('errors' in prepared) return prepared;
+
+  const result = openSource(request, prepared, onSourceOpen);
   const finish = (outcome: Awaited<typeof result>) => {
     if ('errors' in outcome) return outcome;
     try {
       const eventDeadline = (request as ExecutionIntegrationOptions<Context>)[
         subscriptionEventDeadline
       ];
-      return responseStream(outcome.source, outcome.execute, request.signal, eventDeadline);
+      return responseStream(
+        outcome.source,
+        eventExecutor(prepared, request),
+        request.signal,
+        eventDeadline,
+      );
     } catch (cause) {
       return requestError([{ message: message(cause), cause }]);
     }

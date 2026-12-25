@@ -479,17 +479,116 @@
   {
     "id": "shim-list-order",
     "source": "packages/graphql-js/src/language/lists.ts",
-    "find": "parent.output.push(result)",
-    "replace": "parent.output.unshift(result)",
+    "find": "output.push(result)",
+    "replace": "output.unshift(result)",
     "author": "gqqql verification",
     "intent": "Reverse the resulting items in the list fold",
     "witness": "bounds-shim-programmatic-graph > seed 20604 input 0"
   },
   {
+    "id": "shim-external-default",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const literal = suppliedLiteral(field, source, slot, prepared);",
+    "replace": "if (!source.literal) return source.value;\n    const literal = suppliedLiteral(field, source, slot, prepared);",
+    "author": "gqqql verification",
+    "intent": "Use an external argument default as an already internal value",
+    "witness": "bounds-shim-programmatic-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-output",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "printed = printer.fallback ??= untypedLiteral(value, true);",
+    "replace": "printed = untypedLiteral(type.coerceOutputValue(value));",
+    "author": "gqqql verification",
+    "intent": "Apply scalar output coercion to an external schema default",
+    "witness": "bounds-shim-programmatic-defaults > seed 20604 input 18"
+  },
+  {
+    "id": "shim-default-early-print",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const { value, external, name } = printer;",
+    "replace": "const { value, external, name } = printer;\n  if (external && !('getType' in owner)) owner.valueToLiteral?.(value);",
+    "author": "gqqql verification",
+    "intent": "Print an external default while preparing runtime input",
+    "witness": "bounds-shim-default-histories > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-validation",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "coerceScalarDefault(literalDefault(literal), type);",
+    "replace": "void literal;",
+    "author": "gqqql verification",
+    "intent": "Skip independent scalar default validation",
+    "witness": "bounds-shim-composite-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-positions",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (mode !== 'legacy') return { items, context: type.ofType };",
+    "replace": "if (mode !== 'legacy') return { items: external ? items.filter(item => item !== undefined) : items, context: type.ofType };",
+    "author": "gqqql verification",
+    "intent": "Drop undefined list entries from external defaults",
+    "witness": "bounds-shim-default-list-positions > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-reconstruct",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "old?.sdlDefault ?? (!old?.default && old?.defaultValue === undefined)",
+    "replace": "old?.sdlDefault ?? !old?.default",
+    "author": "gqqql verification",
+    "intent": "Expose the printable placeholder as a literal default on a legacy schema view",
+    "witness": "bounds-shim-default-reconstruction > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-numeric-id",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (type.name === 'ID' && typeof value === 'number') {",
+    "replace": "if (type.name === 'ID' && typeof value === 'number' && Math.abs(value) < 1e21) {",
+    "author": "gqqql verification",
+    "intent": "Project exponent-form numeric IDs as float literals",
+    "witness": "bounds-shim-default-boundaries > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-undefined",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const supplied = field.default;",
+    "replace": "const supplied = field.default;\n  if (supplied && !supplied.literal && supplied.value === undefined) return undefined;",
+    "author": "gqqql verification",
+    "intent": "Drop an explicitly undefined nullable default",
+    "witness": "bounds-shim-default-boundaries > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-oneof-coerced",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (type.isOneOf && supplied && data == null) {",
+    "replace": "if (type.isOneOf && supplied && data === undefined) {",
+    "author": "gqqql verification",
+    "intent": "Accept a supplied OneOf member that coerces to null",
+    "witness": "bounds-shim-default-OneOf-hooks > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-sdl-identity",
+    "source": "packages/values/src/input.ts",
+    "find": "options[prepareDefault]?.(definition, literal)",
+    "replace": "literal",
+    "author": "gqqql verification",
+    "intent": "Use shared Boolean constants for execution instead of the occurrence used by the shim",
+    "witness": "bounds-shim-default-SDL-occurrences > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-diagnostics",
+    "source": "packages/graphql-js/src/schema/programmatic.ts",
+    "find": "if (!errors) throw cause;",
+    "replace": "throw cause;",
+    "author": "gqqql verification",
+    "intent": "Let projection errors escape schema validation",
+    "witness": "bounds-shim-default-diagnostics > seed 20604 input 0"
+  },
+  {
     "id": "shim-missing-default",
     "source": "packages/graphql-js/src/value.ts",
-    "find": "if (argument.defaultValue !== undefined) args[argument.name] = argument.defaultValue;",
-    "replace": "if (argument.defaultValue !== undefined) args[argument.name] = null;",
+    "find": "if (fallback !== undefined) args[argument.name] = fallback;",
+    "replace": "if (fallback !== undefined) args[argument.name] = null;",
     "author": "gqqql verification",
     "intent": "Treat an omitted variable as an explicit null for an argument with a default",
     "witness": "bounds-shim-variable-projections > seed 20604 input 2"
@@ -547,5 +646,689 @@
     "author": "gqqql verification",
     "intent": "Discard the explicit disclosure decision when wrapping a scalar error",
     "witness": "bounds-scalar-failure-disclosure > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-replacement",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "resetDefault(argument);",
+    "replace": "void argument;",
+    "author": "gqqql verification",
+    "intent": "Keep the SDL lazy default sentinel after replacing its public default",
+    "witness": "bounds-shim-default-replacements > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-iterator",
+    "source": "packages/graphql-js/src/schema/types.ts",
+    "find": "if (state) return (state.slot ??= {});",
+    "replace": "if (Object.getOwnPropertyDescriptor(argument, 'default')?.writable) return {} as DefaultSlot;\n  if (state) return (state.slot ??= {});",
+    "author": "gqqql verification",
+    "intent": "Consume a newly assigned single-use argument default on every read",
+    "witness": "bounds-shim-default-replacements > seed 20604 input 8"
+  },
+  {
+    "id": "shim-default-id-print",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "return spelling.includes('e')",
+    "replace": "return false",
+    "author": "gqqql verification",
+    "intent": "Print exponent ID defaults as numeric tokens that reparse as floats",
+    "witness": "bounds-shim-default-boundaries > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-mixed",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "checkScalarDefaults(schema, native, diagnostics);",
+    "replace": "if (!diagnostics.length) checkScalarDefaults(schema, native, diagnostics);",
+    "author": "gqqql verification",
+    "intent": "Let projection failures suppress other scalar diagnostics",
+    "witness": "bounds-shim-default-mixed-failures > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-error-class",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const detail = cause instanceof Error ? ': ' + cause.message : '';",
+    "replace": "if (cause instanceof TypeError) throw cause;\n    const detail = cause instanceof Error ? ': ' + cause.message : '';",
+    "author": "gqqql verification",
+    "intent": "Expose a default coercion TypeError through standalone readers",
+    "witness": "bounds-shim-default-diagnostics > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-internal",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "return internalDefaults.get(literal) ?? runtimeDefault(definition, literal);",
+    "replace": "return runtimeDefault(definition, literal);",
+    "author": "gqqql verification",
+    "intent": "Coerce an internal input object again and inject its omitted member defaults",
+    "witness": "bounds-shim-internal-composite-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-stale-validation",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "current.defaultsChecked = schema.config.assumeValid;",
+    "replace": "if (!errors) current.defaultsChecked = schema.config.assumeValid;",
+    "author": "gqqql verification",
+    "intent": "Reuse successful scalar validation after replacing defaults on a schema view",
+    "witness": "bounds-shim-default-mixed-failures > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-refresh-internal",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "current.internalDefaults = internalDefaults;",
+    "replace": "if (!current.views) current.internalDefaults = internalDefaults;",
+    "author": "gqqql verification",
+    "intent": "Drop the internal composite marker when refreshing an edited SDL schema",
+    "witness": "bounds-shim-SDL-legacy-transitions > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-legacy-shadow",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (slot.readSDL) return slot.readSDL();",
+    "replace": "if (slot.readSDL) return field.defaultValue;",
+    "author": "gqqql verification",
+    "intent": "Use a writable legacy value in place of an active SDL literal",
+    "witness": "bounds-shim-SDL-legacy-transitions > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-required-hook",
+    "source": "packages/values/src/input.ts",
+    "find": "required && value === null && variables !== preparedDefaultScope",
+    "replace": "required && value === null",
+    "author": "gqqql verification",
+    "intent": "Reject the null result of a required prepared scalar default",
+    "witness": "bounds-shim-required-scalar-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-explicit-hook",
+    "source": "packages/values/src/input.ts",
+    "find": "required && value === null && variables !== preparedDefaultScope",
+    "replace": "required && value === null && !options[prepareDefault]",
+    "author": "gqqql verification",
+    "intent": "Extend the prepared default exception to explicit request literals",
+    "witness": "bounds-shim-required-scalar-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-variable-plan",
+    "source": "packages/graphql-js/src/value.ts",
+    "find": "const native = toNativeSchema(schema);\n  const result = coerceVariables(native, definitions, inputs, shimInputPlan(schema));",
+    "replace": "const plan = shimInputPlan(schema);\n  const result = coerceVariables(toNativeSchema(schema), definitions, inputs, plan);",
+    "author": "gqqql verification",
+    "intent": "Select the input plan before refreshing a previously read variable default",
+    "witness": "bounds-shim-edited-variable-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-view-clear",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "binding.defaultValue = argument.defaultValue;",
+    "replace": "binding.defaultValue = undefined;",
+    "author": "gqqql verification",
+    "intent": "Lose the effective legacy value when a lazy SDL literal is cleared",
+    "witness": "bounds-shim-edited-SDL-reconstruction > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-view-owner",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "default: sdlDefault ? undefined : result.default,",
+    "replace": "default: result.default,",
+    "author": "gqqql verification",
+    "intent": "Reclassify a shadowed SDL literal as a programmatic source on extension",
+    "witness": "bounds-shim-edited-SDL-reconstruction > seed 20604 input 6"
+  },
+  {
+    "id": "shim-default-view-rebuild",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "return runtimeDefault(node, literal);",
+    "replace": "return literal;",
+    "author": "gqqql verification",
+    "intent": "Rebuild an SDL view with the shared Boolean instead of its prepared occurrence",
+    "witness": "bounds-shim-edited-SDL-reconstruction > seed 20604 input 7"
+  },
+  {
+    "id": "shim-default-copy-legacy",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "{ default: value, defaultValue: arg.defaultValue }",
+    "replace": "{ default: value, ...(!value?.literal && { defaultValue: arg.defaultValue }) }",
+    "author": "gqqql verification",
+    "intent": "Discard a separately supplied legacy fallback under a programmatic literal",
+    "witness": "bounds-shim-copied-dual-defaults > seed 20604 input 9"
+  },
+  {
+    "id": "shim-default-copy-replacement",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "const legacyLiteral = old && 'legacyLiteral' in old ? (old.legacyLiteral ?? null) : literal;",
+    "replace": "const legacyLiteral = literal;",
+    "author": "gqqql verification",
+    "intent": "Use the replacement as the legacy fallback in a copied SDL view",
+    "witness": "bounds-shim-copied-dual-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-deep-recursion",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const fields = type && isInputObjectType(type) ? type.getFields() : undefined;",
+    "replace": "const fields = type && isInputObjectType(type) ? type.getFields() : undefined;\n        if (node.kind === 'ObjectValue' && fields) {\n          return { value: { kind: Kind.Object, fields: node.fields.map(field => ({\n            kind: Kind.ObjectField, name: field.name.value, value: fields[field.name.value]\n              ? prepareLiteral(fields[field.name.value].type, field.value) : toNativeNode(field.value)\n          })) } };\n        }",
+    "author": "gqqql verification",
+    "intent": "Recurse on the host stack when projecting a chain of child objects",
+    "witness": "bounds-shim-deep-object-defaults > seed 20604 input 3"
+  },
+  {
+    "id": "shim-default-opaque-recursion",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const scalar = type && isScalarType(type) && !specifiedScalars.has(type.name);",
+    "replace": "const scalar = type && isScalarType(type) && !specifiedScalars.has(type.name);\n      if (scalar && node.kind === 'ObjectValue') toNativeNode(node);",
+    "author": "gqqql verification",
+    "intent": "Reenter recursive AST conversion for an opaque scalar default literal",
+    "witness": "bounds-shim-nested-fallback-paths > seed 20604 input 8"
+  },
+  {
+    "id": "shim-default-omitted-recursion",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (fallback && 'value' in fallback) return fallback;\n        if (active?.has(node)) throw new TypeError('Input defaults form a cycle.');",
+    "replace": "if (fallback && 'value' in fallback) return fallback;\n        if (active?.has(node)) return { value: node.defaultValue };",
+    "author": "gqqql verification",
+    "intent": "Silently omit a cyclic field instead of reporting the cycle during default expansion",
+    "witness": "bounds-shim-cyclic-omitted-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-unknown-undefined",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "(input as Record<string, unknown>)[name] !== undefined",
+    "replace": "true",
+    "author": "gqqql verification",
+    "intent": "Reject unknown input members even if their value is undefined",
+    "witness": "bounds-shim-composite-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-opaque-hole",
+    "source": "packages/graphql-js/src/schema/untyped.ts",
+    "find": "if (external && value === undefined) return nullValue;",
+    "replace": "if (external && value === undefined) return undefined;",
+    "author": "gqqql verification",
+    "intent": "Reject holes in opaque scalar list defaults during printing",
+    "witness": "bounds-shim-opaque-printable-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-policy",
+    "source": "packages/graphql-js/src/schema/programmatic.ts",
+    "find": "fieldPolicyDeclarations(schema),",
+    "replace": "undefined,",
+    "author": "gqqql verification",
+    "intent": "Drop native field policies when rebuilding a wrapped schema",
+    "witness": "bounds-shim-field-policy-rebuilds > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-inheritance",
+    "source": "packages/graphql-js/src/schema/programmatic.ts",
+    "find": "fieldPolicyDeclarations(schema),",
+    "replace": "schema.fieldPolicies,",
+    "author": "gqqql verification",
+    "intent": "Promote inherited field policies to explicit overrides when rebuilding",
+    "witness": "bounds-shim-field-policy-rebuilds > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-oneof-enum",
+    "source": "packages/graphql-js/src/value.ts",
+    "find": "if (value == null && type.isOneOf) {",
+    "replace": "if (value === undefined && type.isOneOf) {",
+    "author": "gqqql verification",
+    "intent": "Accept a null enum mapping after OneOf coercion",
+    "witness": "bounds-shim-default-OneOf-enum > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-typed-iterator",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "read = { items: listItems(input, true) };",
+    "replace": "read = { items: Array.isArray(input) ? input : listItems(input, true) };",
+    "author": "gqqql verification",
+    "intent": "Read indexed array positions instead of the iterator at a typed list slot",
+    "witness": "bounds-shim-typed-array-iterators > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-deep-oneof-enum",
+    "source": "packages/graphql-js/src/value.ts",
+    "find": "if (parent.index >= 0 && parent.item !== value) {",
+    "replace": "if (parent.index >= 0 && parent.item !== value && value !== null) {",
+    "author": "gqqql verification",
+    "intent": "Skip null enum projection in the iterative input object path",
+    "witness": "bounds-shim-default-OneOf-enum > seed 20604 input 4"
+  },
+  {
+    "id": "shim-history-request",
+    "source": "packages/values/src/input.ts",
+    "find": "mappedNull?.(fields.get(selected)!.type, values[selected])",
+    "replace": "false",
+    "author": "gqqql verification",
+    "intent": "Defer checking a null enum mapping until a resolver reads the variable",
+    "witness": "bounds-shim-histories-OneOf-requests > seed 20604 input 0"
+  },
+  {
+    "id": "shim-history-sdl",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "revision !== started",
+    "replace": "revision < 0",
+    "author": "gqqql verification",
+    "intent": "Reuse a warmed SDL argument after editing an omitted nested field",
+    "witness": "bounds-shim-histories-nested-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-history-getter",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "if (key === 'defaultValue') return read();",
+    "replace": "if (false) return read();",
+    "author": "gqqql verification",
+    "intent": "Memoize the public SDL getter across changes to nested fields",
+    "witness": "bounds-shim-histories-nested-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-history-object",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (raw === undefined) {",
+    "replace": "if (!present || (external && raw === undefined)) {",
+    "author": "gqqql verification",
+    "intent": "Lose a legacy input object with an undefined optional member",
+    "witness": "bounds-shim-histories-legacy-composites > seed 20604 input 0"
+  },
+  {
+    "id": "shim-history-list",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (item !== undefined) printable.push(item);",
+    "replace": "printable.push(item);",
+    "author": "gqqql verification",
+    "intent": "Lose a legacy list containing a hole during literal projection",
+    "witness": "bounds-shim-histories-legacy-composites > seed 20604 input 1"
+  },
+  {
+    "id": "shim-history-iterator",
+    "source": "packages/graphql-js/src/schema/untyped.ts",
+    "find": "Reflect.apply(iterator, input, [])",
+    "replace": "iterator.call(input)",
+    "author": "gqqql verification",
+    "intent": "Require a callable iterator to inherit an unmodified call method",
+    "witness": "bounds-shim-histories-iterable-hosts > seed 20604 input 0"
+  },
+  {
+    "id": "shim-interleaved-fallback",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "revision !== started",
+    "replace": "(revision < 0 || (sdlDefault && revision !== started))",
+    "author": "gqqql verification",
+    "intent": "Ignore nested edits after shadowing a warmed SDL fallback",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-interleaved-projection",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "if (revision !== editRevision) return false;",
+    "replace": "if (false) return false;",
+    "author": "gqqql verification",
+    "intent": "Clear writes made from an iterator after projecting an earlier input",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 1"
+  },
+  {
+    "id": "shim-interleaved-read",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "revision = started;",
+    "replace": "revision = inputRevision;",
+    "author": "gqqql verification",
+    "intent": "Mark a composite as current after a callback changed an earlier field during its read",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 5"
+  },
+  {
+    "id": "shim-interleaved-chain",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "retries >= changes.size",
+    "replace": "retries >= 1",
+    "author": "gqqql verification",
+    "intent": "Stop after a single refresh when an iterator installed another iterable on an earlier field",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 6"
+  },
+  {
+    "id": "shim-fallback-snapshot",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "if (clearedInputs?.has(key)) {",
+    "replace": "if (false) {",
+    "author": "gqqql verification",
+    "intent": "Freeze a cleared input fallback as an explicit legacy value after projection",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-fallback-copy",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "if (binding.cachedFallback === undefined) continue;",
+    "replace": "continue;",
+    "author": "gqqql verification",
+    "intent": "Skip a copied fallback when a nested field changes before the first argument read",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-fallback-literal",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "fallback ? { ...fallback } : literalValue(internal, field.type, false)",
+    "replace": "literalValue(internal, field.type, false)",
+    "author": "gqqql verification",
+    "intent": "Print a coerced input snapshot instead of preserving omitted fields in the SDL literal",
+    "witness": "bounds-shim-histories-interleaved-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-fallback-diagnostics",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "if (revision === views.revision()) {",
+    "replace": "if (true) {",
+    "author": "gqqql verification",
+    "intent": "Return errors collected before a callback repaired a default",
+    "witness": "bounds-shim-histories-validation-repairs > seed 20604 input 0"
+  },
+  {
+    "id": "shim-fallback-retry-errors",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "if (revision === views.revision()) {",
+    "replace": "if (revision === views.revision()) {\n            if (retries) diagnostics.length = before;",
+    "author": "gqqql verification",
+    "intent": "Drop unrelated errors on the stable pass after a repair",
+    "witness": "bounds-shim-histories-validation-repairs > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-clear-stack",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const fallback = source ? undefined : clearedFallback(node)?.prepare();",
+    "replace": "const fallback = undefined;",
+    "author": "gqqql verification",
+    "intent": "Restart the traversal at each cleared SDL fallback and lose the cycle guard",
+    "witness": "bounds-shim-histories-cleared-chains > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-validation-revision",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "if (!views || views.revision() === revision) {",
+    "replace": "if (true) {",
+    "author": "gqqql verification",
+    "intent": "Keep validation diagnostics from before a scalar callback changed a default",
+    "witness": "bounds-shim-histories-scalar-revisions > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-legacy-ast",
+    "source": "packages/graphql-js/src/value.ts",
+    "find": "argument ? readDefault(field) : field.defaultValue",
+    "replace": "readDefault(field)",
+    "author": "gqqql verification",
+    "intent": "Apply v17 defaults to the legacy valueFromAST helper",
+    "witness": "bounds-shim-histories-legacy-valueFromAST > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-defer-error",
+    "source": "packages/values/src/input.ts",
+    "find": "if (internal && prepared.error) return state.fail(failure(prepared.error));",
+    "replace": "if (internal && prepared.error) return null;",
+    "author": "gqqql verification",
+    "intent": "Silently accept a rejected external default on omission",
+    "witness": "bounds-shim-histories-assumed-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-assumed-sort",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "assumeValid = state(previous).assumeValid",
+    "replace": "assumeValid = false",
+    "author": "gqqql verification",
+    "intent": "Check unused scalar defaults after sorting an assumed-valid schema",
+    "witness": "bounds-shim-histories-assumed-defaults > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-snapshot-check",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "if (internalDefault(definition.defaultValue)) continue;",
+    "replace": "if (false) continue;",
+    "author": "gqqql verification",
+    "intent": "Replay a scalar hook inside a retained internal snapshot during validation",
+    "witness": "bounds-shim-histories-cleared-scalar-snapshots > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-printer-owner",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "if (prior.scalarPrinters) native = refreshDefaults(native, schema).native;",
+    "replace": "void prior.scalarPrinters;",
+    "author": "gqqql verification",
+    "intent": "Print a copied default through the source scalar hooks",
+    "witness": "bounds-shim-default-reconstruction > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-printer-mode",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (external && type.valueToLiteral) {",
+    "replace": "if (type.valueToLiteral) {",
+    "author": "gqqql verification",
+    "intent": "Send a legacy internal default to the external literal hook",
+    "witness": "bounds-shim-default-reconstruction > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-checked-copy",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "if (prior.assumeValid && prior.internalDefaults) current.views.retryRejected();",
+    "replace": "void prior.assumeValid;",
+    "author": "gqqql verification",
+    "intent": "Leave rejected defaults untouched when an extension adds missing enum members",
+    "witness": "bounds-shim-histories-extension-repairs > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-assumed-helper",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "if (old?.default && rejected instanceof RejectedDefault) {",
+    "replace": "if (false) {",
+    "author": "gqqql verification",
+    "intent": "Read the deferred error placeholder instead of preparing a copied external default",
+    "witness": "bounds-shim-histories-extension-repairs > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-retry-iterator",
+    "source": "packages/graphql-js/src/schema/views.ts",
+    "find": "registerViewDefault(result, { source: old.default, type, lists: rejected.lists });",
+    "replace": "registerViewDefault(result, { source: old.default, type });",
+    "author": "gqqql verification",
+    "intent": "Consume an iterable again when an extension repairs a rejected default",
+    "witness": "bounds-shim-histories-iterable-positions > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-iterable-position",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "position ? readList(position, input) : listItems(input, external)",
+    "replace": "position ? readList(slot!.lists!, input) : listItems(input, external)",
+    "author": "gqqql verification",
+    "intent": "Merge two siblings that share a repeatable iterable",
+    "witness": "bounds-shim-histories-iterable-positions > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-iterator-field-order",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "parent.step.keys?.[parent.output.length] ?? parent.output.length",
+    "replace": "parent.output.length",
+    "author": "gqqql verification",
+    "intent": "Replay materialized iterators at a different field after sorting",
+    "witness": "bounds-shim-histories-iterable-positions > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-throwing-projection",
+    "source": "packages/graphql-js/src/schema/schema.ts",
+    "find": "refreshDefaults(current.native, changes, diagnostics, current.assumeValid)",
+    "replace": "refreshDefaults(current.native, changes, errors, current.assumeValid)",
+    "author": "gqqql verification",
+    "intent": "Throw on an earlier invalid field before a later iterator repairs it during direct execution",
+    "witness": "bounds-shim-histories-validation-repairs > seed 20604 input 2"
+  },
+  {
+    "id": "shim-default-helper-identity",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "return previous.value as T;",
+    "replace": "return value;",
+    "author": "gqqql verification",
+    "intent": "Reassemble a composite default on every standalone read",
+    "witness": "bounds-shim-histories-composite-identity > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-resolver-identity",
+    "source": "packages/values/src/input.ts",
+    "find": "options[completeDefault]?.(literal!, value, fallback);",
+    "replace": "void value;",
+    "author": "gqqql verification",
+    "intent": "Lose the connection between a successful native default and the helper result",
+    "witness": "bounds-shim-histories-composite-identity > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-live-identity",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "dependencies.every((item, i) => Object.is(item, previous.dependencies[i]))",
+    "replace": "true",
+    "author": "gqqql verification",
+    "intent": "Reuse a composite after its enum mapping changes",
+    "witness": "bounds-shim-histories-nested-edits > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-scalar-list-identity",
+    "source": "packages/graphql-js/src/execution.ts",
+    "find": "return named instanceof GraphQLScalarType && !list;",
+    "replace": "return named instanceof GraphQLScalarType;",
+    "author": "gqqql verification",
+    "intent": "Skip the shared result for an argument with a list of scalars",
+    "witness": "bounds-shim-histories-composite-identity > seed 20604 input 2"
+  },
+  {
+    "id": "shim-default-singleton-owner",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "(supplied.literal || literal.kind === Kind.Boolean) &&",
+    "replace": "literal.kind === Kind.Boolean &&",
+    "author": "gqqql verification",
+    "intent": "Let an argument and a directive overwrite the same singleton list occurrence",
+    "witness": "bounds-shim-histories-composite-identity > seed 20604 input 3"
+  },
+  {
+    "id": "shim-default-replay-array",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "read = { items: listItems(input, true) };",
+    "replace": "read = { items: Array.isArray(input) && input[Symbol.iterator] === Array.prototype.values ? input : listItems(input, true) };",
+    "author": "gqqql verification",
+    "intent": "Reread array indices after a sibling edit",
+    "witness": "bounds-shim-histories-list-failure-replay > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-replay-throw",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "reads.set(input, read);",
+    "replace": "if (!('error' in read)) reads.set(input, read);",
+    "author": "gqqql verification",
+    "intent": "Retry an interrupted generator after a sibling edit",
+    "witness": "bounds-shim-histories-list-failure-replay > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-parent-readback",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "native ? publicDefault(literal, type, value, objects) : value",
+    "replace": "value",
+    "author": "gqqql verification",
+    "intent": "Expose cached native input containers to the first parent",
+    "witness": "bounds-shim-histories-repeated-parents > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-bigint-loss",
+    "source": "packages/graphql-js/src/schema/builtins.ts",
+    "find": "Number.isFinite(number) && BigInt(number) === value",
+    "replace": "Number.isFinite(number)",
+    "author": "gqqql verification",
+    "intent": "Round an inexact bigint before Float coercion",
+    "witness": "bounds-shim-histories-bigint-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-bigint-exact",
+    "source": "packages/graphql-js/src/schema/builtins.ts",
+    "find": "name === 'Int' || name === 'Float'",
+    "replace": "name === 'Float'",
+    "author": "gqqql verification",
+    "intent": "Reject an exact signed bigint default",
+    "witness": "bounds-shim-histories-bigint-defaults > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-fixed-enum",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "stable: stable && result.length === 0",
+    "replace": "stable: stable",
+    "author": "gqqql verification",
+    "intent": "Ignore a supplied live enum mapping after the first parent",
+    "witness": "bounds-shim-histories-live-parent-defaults > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-fixed-getter",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "!ownValue(field, 'type', inner)",
+    "replace": "false",
+    "author": "gqqql verification",
+    "intent": "Skip the input field type getter on later parents",
+    "witness": "bounds-shim-histories-repeated-parents > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-legacy-enum-remap",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "literal.kind === Kind.Object || literal.kind === Kind.Enum",
+    "replace": "literal.kind === Kind.Object",
+    "author": "gqqql verification",
+    "intent": "Adapt an already internal legacy enum through its changed public mapping",
+    "witness": "bounds-shim-histories-live-parent-defaults > seed 20604 input 3"
+  },
+  {
+    "id": "shim-default-field-replay",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "prepared?.get(node) ?? type.getFields()",
+    "replace": "type.getFields()",
+    "author": "gqqql verification",
+    "intent": "Read the field map again after preparing an external default",
+    "witness": "bounds-shim-histories-default-field-reads > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-field-cache-read",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const shape = objects!.get(record)!;",
+    "replace": "current.getFields(); const shape = objects!.get(record)!;",
+    "author": "gqqql verification",
+    "intent": "Reopen the input field map to collect default dependencies after coercion",
+    "witness": "bounds-shim-histories-default-field-reads > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-sdl-outer",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "const occurrence = compositeDefaults.has(literal) ? literal : prepared;",
+    "replace": "const occurrence = literal;",
+    "author": "gqqql verification",
+    "intent": "Disconnect an omitted SDL composite from its per-definition native completion",
+    "witness": "bounds-shim-histories-omitted-SDL-composites > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-sdl-list",
+    "source": "packages/graphql-js/src/schema/types.ts",
+    "find": "return !!slot?.type && isListType(getNullableType(slot.type));",
+    "replace": "return !!slot?.source && isListType(getNullableType(slot.type));",
+    "author": "gqqql verification",
+    "intent": "Pass an omitted SDL singleton list straight through scalar adaptation",
+    "witness": "bounds-shim-histories-omitted-SDL-composites > seed 20604 input 1"
+  },
+  {
+    "id": "shim-default-sdl-omission",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "compositeDefaults.set(result, new WeakMap());\n  }\n  occurrenceDefaults.set(definition, result);",
+    "replace": "void result;\n  }\n  occurrenceDefaults.set(definition, result);",
+    "author": "gqqql verification",
+    "intent": "Rebuild an omitted SDL child independently on each helper read",
+    "witness": "bounds-shim-histories-omitted-SDL-composites > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-sdl-fallback-share",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "fallback?.save(result);",
+    "replace": "fallback?.save(items[0]);",
+    "author": "gqqql verification",
+    "intent": "Save the transient result instead of the shared cleared fallback",
+    "witness": "bounds-shim-histories-warm-SDL-children > seed 20604 input 0"
+  },
+  {
+    "id": "shim-default-sdl-late-lookup",
+    "source": "packages/graphql-js/src/schema/values.ts",
+    "find": "if (!ordinaryLookup(type)) {",
+    "replace": "if (false) {",
+    "author": "gqqql verification",
+    "intent": "Skip an override installed after publishing an SDL child",
+    "witness": "bounds-shim-histories-warm-SDL-children > seed 20604 input 1"
   }
 ]

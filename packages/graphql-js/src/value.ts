@@ -16,7 +16,19 @@ import {
   type VariableDefinitionNode,
 } from './language/index';
 import { foldLists } from './language/lists';
-import { inputLiteral } from './schema/values';
+import { hasPreparedList } from './schema/types';
+import { shimInputPlan } from './schema/scalar-hooks';
+import {
+  completedDefault,
+  DefaultObject,
+  type DefaultObjects,
+  inputLiteral,
+  LegacyInput,
+  projectedDefault,
+  readDefault,
+  stableDefault,
+  stillStable,
+} from './schema/values';
 import { nativeVariableDefinitions } from './language/conversion';
 import {
   GraphQLEnumType,
@@ -27,12 +39,12 @@ import {
   GraphQLSchema,
   getNamedType,
   isInputType,
-  scalarHooks,
   toNativeSchema,
   type GraphQLArgument,
   type GraphQLDirective,
   type GraphQLField,
   type GraphQLInputType,
+  type GraphQLNullableInputType,
   type GraphQLNamedInputType,
   type GraphQLNamedType,
   type GraphQLType,
@@ -85,6 +97,15 @@ export function valueFromAST(
   type: GraphQLInputType,
   variables?: ObjMap | null,
 ): unknown {
+  return inputFromAST(node, type, variables, false);
+}
+
+function inputFromAST(
+  node: ValueNode | null | undefined,
+  type: GraphQLInputType,
+  variables: ObjMap | null | undefined,
+  argument: boolean,
+): unknown {
   if (!node) return undefined;
 
   const required = type instanceof GraphQLNonNull;
@@ -93,7 +114,7 @@ export function valueFromAST(
   if (!(nullable instanceof GraphQLList)) {
     if (node.kind === 'Variable') result = own(variables, node.name.value);
     else if (node.kind === 'NullValue') result = null;
-    else result = namedValue(node, nullable, variables);
+    else result = namedValue(node, nullable, variables, argument);
   } else {
     result = foldLists<ValueNode, GraphQLInputType, unknown>(
       node,
@@ -111,7 +132,7 @@ export function valueFromAST(
             items: node.kind === 'ListValue' ? node.values : [node],
             context: nullable.ofType,
           };
-        } else value = namedValue(node, nullable, variables);
+        } else value = namedValue(node, nullable, variables, argument);
         if (value === undefined || (required && value === null)) return;
         return { value };
       },
@@ -124,7 +145,8 @@ export function valueFromAST(
 function namedValue(
   node: ValueNode,
   type: GraphQLNamedInputType,
-  variables?: ObjMap | null,
+  variables: ObjMap | null | undefined,
+  argument: boolean,
 ): unknown {
   if (type instanceof GraphQLInputObjectType) {
     if (node.kind !== 'ObjectValue') return undefined;
@@ -136,10 +158,11 @@ function namedValue(
       const missing =
         !entry || (entry.kind === 'Variable' && own(variables, entry.name.value) === undefined);
       if (missing) {
-        if (field.defaultValue !== undefined) value[field.name] = field.defaultValue;
+        const fallback = argument ? readDefault(field) : field.defaultValue;
+        if (fallback !== undefined) value[field.name] = fallback;
         else if (field.type instanceof GraphQLNonNull) return undefined;
       } else {
-        const item = valueFromAST(entry, field.type, variables);
+        const item = inputFromAST(entry, field.type, variables, argument);
         if (item === undefined) return undefined;
         value[field.name] = item;
       }
@@ -169,25 +192,35 @@ type Projection = {
 } & (
   | {
       readonly keys: readonly string[];
+      readonly type: GraphQLInputObjectType;
       readonly fields: ReturnType<GraphQLInputObjectType['getFields']>;
+      readonly shape?: DefaultObject;
       readonly input: ObjMap;
       copy?: Record<string, unknown>;
     }
   | {
       readonly keys?: undefined;
-      readonly type: GraphQLInputType;
+      readonly type: GraphQLList<GraphQLInputType>;
       readonly input: readonly unknown[];
       copy?: unknown[];
     }
 );
 
 // @ref LLP 0011#variable-and-argument-adaptation
+class InvalidOneOfMember extends GraphQLError {}
+
 function project(
+  type: GraphQLInputObjectType,
   input: ObjMap,
   previous: Record<string, unknown> | undefined,
   key: string,
   value: unknown,
 ) {
+  if (value == null && type.isOneOf) {
+    throw new InvalidOneOfMember(
+      'Expected a non-null value for OneOf field "' + type.name + '.' + key + '".',
+    );
+  }
   const copy: Record<string, unknown> = previous ?? Object.assign(createValueMap(), input);
   copy[key] = value;
   return copy;
@@ -207,8 +240,9 @@ export function argumentNamedType(argument: GraphQLArgument): unknown {
 }
 
 export interface InputIdentity {
-  type?: GraphQLInputObjectType;
+  type?: GraphQLInputType;
   input?: object;
+  result?: ReturnType<typeof stableDefault>;
 }
 
 function stableInputField(
@@ -238,6 +272,7 @@ interface ProjectionState {
   firstType?: GraphQLInputType;
   result?: object;
   projections?: Map<GraphQLInputType, Map<object, object>>;
+  objects?: DefaultObjects;
 }
 
 function projections(state: ProjectionState, type: GraphQLInputType) {
@@ -263,13 +298,34 @@ export function adaptInput(
 ): unknown {
   if (value == null) return value;
   if (type instanceof GraphQLNonNull) type = type.ofType;
-  if (type instanceof GraphQLEnumType) return type.getValue(String(value))?.value;
+  if (type instanceof GraphQLEnumType) {
+    return value instanceof LegacyInput ? value.value : type.getValue(String(value))?.value;
+  }
   if (typeof value !== 'object' || type instanceof GraphQLScalarType) return value;
+  if (identity && identity.input === value && identity.type === type) {
+    if (!identity.result) return value;
+    if (stillStable(identity.result)) return identity.result.value;
+    identity.input = undefined;
+    identity.result = undefined;
+  }
+  if (value instanceof LegacyInput) return value.value;
+
+  const literal = completedDefault(value);
+  if (literal) {
+    const cached = stableDefault(literal, type);
+    if (cached) {
+      if (identity && !identity.input) {
+        identity.type = type;
+        identity.input = value;
+        identity.result = cached;
+      }
+      return cached.value;
+    }
+  }
   if (!state) {
     if (type instanceof GraphQLList && getNamedType(type) instanceof GraphQLScalarType) {
-      return value;
+      return projectedDefault(type, literal, value);
     }
-    if (identity && identity.input === value && identity.type === type) return value;
     let probesLeft = 0;
     if (identity && !identity.type && type instanceof GraphQLInputObjectType) {
       identity.type = type;
@@ -277,6 +333,7 @@ export function adaptInput(
     }
     state = { root: value, rootType: type, probesLeft };
   }
+  if (literal) state.objects ??= new Map();
   if (depth === directProjectionDepth) {
     state.probesLeft = 0;
     return projectIterative(type, value, state);
@@ -296,12 +353,19 @@ export function adaptInput(
   if (type instanceof GraphQLInputObjectType) {
     const input = value as ObjMap;
     const fields = type.getFields();
+    const shape = state.objects && new DefaultObject(fields);
     let copy: Record<string, unknown> | undefined;
     for (const key in input) {
       if (!Object.hasOwn(input, key)) continue;
 
       const field = fields[key];
-      const named = field && getNamedType(field.type);
+      if (!field) {
+        state.probesLeft = 0;
+        continue;
+      }
+      const inner = field.type;
+      shape?.record(key, field, inner);
+      const named = getNamedType(inner);
       if (state.probesLeft) {
         state.probesLeft =
           named &&
@@ -310,14 +374,15 @@ export function adaptInput(
             ? state.probesLeft - 1
             : 0;
       }
-      if (!field || named instanceof GraphQLScalarType) continue;
+      if (named instanceof GraphQLScalarType && !hasPreparedList(field)) continue;
 
       const item = input[key];
-      const next = adaptInput(field.type, item, undefined, depth + 1, state);
-      if (item !== next) copy = project(input, copy, key, next);
+      const next = adaptInput(inner, item, undefined, depth + 1, state);
+      if (item !== next) copy = project(type, input, copy, key, next);
     }
 
     result = copy ?? input;
+    if (shape) state.objects!.set(result, shape);
   } else if (type instanceof GraphQLList && Array.isArray(value)) {
     const inner = type.ofType;
     let copy: unknown[] | undefined;
@@ -328,8 +393,9 @@ export function adaptInput(
     }
     result = copy ?? value;
   }
-  if (identity && state.probesLeft && result === value) identity.input = value;
   if (result !== value) finishInput(result);
+  if (literal) result = projectedDefault(type, literal, result, state.objects);
+  if (identity && state.probesLeft && result === value) identity.input = value;
   if (depth && result !== value) {
     if (state.projections) projections(state, type).set(value, result);
     else state.result = result;
@@ -341,7 +407,8 @@ function projectIterative(type: GraphQLInputType, value: unknown, state: Project
   let parent: Projection | undefined;
   for (;;) {
     if (type instanceof GraphQLNonNull) type = type.ofType;
-    if (value != null && type instanceof GraphQLEnumType) {
+    if (value instanceof LegacyInput) value = value.value;
+    else if (value != null && type instanceof GraphQLEnumType) {
       value = type.getValue(String(value))?.value;
     } else if (value && typeof value === 'object' && !(type instanceof GraphQLScalarType)) {
       const projected = projections(state, type);
@@ -349,11 +416,15 @@ function projectIterative(type: GraphQLInputType, value: unknown, state: Project
       if (seen) value = seen;
       else {
         projected.set(value, value);
+        if (!state.objects && completedDefault(value)) state.objects = new Map();
         if (type instanceof GraphQLInputObjectType) {
+          const fields = type.getFields();
           parent = {
             parent,
             seen: projected,
-            fields: type.getFields(),
+            type,
+            fields,
+            shape: state.objects && new DefaultObject(fields),
             input: value as ObjMap,
             keys: Object.keys(value),
             index: -1,
@@ -364,7 +435,7 @@ function projectIterative(type: GraphQLInputType, value: unknown, state: Project
           parent = {
             parent,
             seen: projected,
-            type: type.ofType,
+            type,
             input: value,
             keys: undefined,
             index: -1,
@@ -377,13 +448,23 @@ function projectIterative(type: GraphQLInputType, value: unknown, state: Project
     while (parent) {
       if (parent.keys) {
         if (parent.index >= 0 && parent.item !== value) {
-          parent.copy = project(parent.input, parent.copy, parent.keys[parent.index], value);
+          parent.copy = project(
+            parent.type,
+            parent.input,
+            parent.copy,
+            parent.keys[parent.index],
+            value,
+          );
         }
         while (++parent.index < parent.keys.length) {
           const key = parent.keys[parent.index];
           const field = parent.fields[key];
-          if (!field || getNamedType(field.type) instanceof GraphQLScalarType) continue;
-          type = field.type;
+          if (!field) continue;
+
+          const inner = field.type;
+          parent.shape?.record(key, field, inner);
+          if (getNamedType(inner) instanceof GraphQLScalarType && !hasPreparedList(field)) continue;
+          type = inner;
           value = parent.item = parent.input[key];
           break;
         }
@@ -393,13 +474,21 @@ function projectIterative(type: GraphQLInputType, value: unknown, state: Project
           (parent.copy ??= parent.input.slice(0, parent.index)).push(value);
         }
         if (++parent.index < parent.input.length) {
-          type = parent.type;
+          type = parent.type.ofType;
           value = parent.item = parent.input[parent.index];
           break;
         }
       }
-      value = parent.copy ? finishInput(parent.copy) : parent.input;
-      if (parent.copy) parent.seen.set(parent.input, parent.copy);
+      const output = parent.copy ? finishInput(parent.copy) : parent.input;
+      if (parent.keys && parent.shape) state.objects!.set(output, parent.shape);
+      const result = projectedDefault(
+        parent.type,
+        completedDefault(parent.input),
+        output,
+        state.objects,
+      );
+      if (result !== parent.input) parent.seen.set(parent.input, result);
+      value = result;
       parent = parent.parent;
     }
     if (!parent) return value;
@@ -449,7 +538,7 @@ export function variableMetadata(
       else if (!(type instanceof GraphQLNonNull)) type = new GraphQLNonNull(type);
     }
 
-    if (required) type = new GraphQLNonNull(type);
+    if (required) type = new GraphQLNonNull(type as GraphQLNullableInputType);
     const literal = entry.defaultValue === null ? undefined : nodes[index].defaultValue;
     const signature = { name, type, default: literal && { literal } };
     sources[name] =
@@ -521,15 +610,15 @@ export function getVariableValues(
   }
   const definitions =
     nativeVariableDefinitions(nodes) ?? nodes.map(node => toNativeNode(node) as NativeVariable);
-  const scalars = scalarHooks(schema);
-  const result = coerceVariables(
-    toNativeSchema(schema),
-    definitions,
-    inputs,
-    scalars.size ? { scalars } : undefined,
-  );
+  const native = toNativeSchema(schema);
+  const result = coerceVariables(native, definitions, inputs, shimInputPlan(schema));
   if (!result.ok) return { errors: [fromErrorRecord(result.error)] };
-  return { variableValues: variableMetadata(schema, nodes, inputs, definitions, result.value) };
+  try {
+    return { variableValues: variableMetadata(schema, nodes, inputs, definitions, result.value) };
+  } catch (error) {
+    if (error instanceof InvalidOneOfMember) return { errors: [error] };
+    throw error;
+  }
 }
 
 /** Resolves field or directive arguments using variables and schema defaults. */
@@ -559,12 +648,13 @@ export function getArgumentValues(
       value === undefined ||
       (value.kind === 'Variable' && own(variables, value.name.value) === undefined);
     if (missing) {
-      if (argument.defaultValue !== undefined) args[argument.name] = argument.defaultValue;
+      const fallback = readDefault(argument);
+      if (fallback !== undefined) args[argument.name] = fallback;
       else if (argument.type instanceof GraphQLNonNull) {
         throw new GraphQLError('Argument "' + argument.name + '" is required.');
       }
     } else {
-      const item = valueFromAST(value, argument.type, variables);
+      const item = inputFromAST(value, argument.type, variables, true);
       if (item === undefined) {
         throw new GraphQLError('Invalid value for argument "' + argument.name + '".');
       }

@@ -25,6 +25,7 @@ property has to catch the fault and the other properties have to pass.
 | [BatchSignals](#batch-resolver-signals) | When do per-row and shared batch resolver signals abort or unregister? |
 | [EngineWaveBatch](#engine-wave-and-batch-fallback) | Do overflow-heap waves, object-array fallback, `objectLoaders` and sibling cancellation respect depth order, deduplication and signal lifetimes? |
 | [DeliveryDeadline](#delivery-deadlines) | Where does a timeout appear if the deadline passes during a list read? |
+| [SubscriptionSource](#subscription-events) | Who owns a source that resolves after abort? |
 | [SubscriptionOverlap](#subscription-events) | Can a later event finish first? |
 | [Incremental](#incremental-delivery) | Which patches can follow a failed parent? |
 | [IncrementalLifecycle](#incremental-lifecycle-and-batch-boundaries) | How do contained failures, cancelled stream reads, lookahead errors, flush windows, timeouts and `maxFieldErrors` interact? |
@@ -154,6 +155,13 @@ path for abstract types and object iterables. Actual getters, iterator
 methods and concrete type resolution are outside the model.
 
 ## Subscription events
+
+[SubscriptionSource](subscription-source.ts) starts with one pending split
+source and one watcher. Abort can precede or follow success or failure.
+Publication and the start of late disposal are atomic. The invariants hold
+even while the resolver or cleanup remains pending. Cleanup resolution and
+rejection have the same effect. Counts exclude calls made by the host
+after handoff. The model assumes an iterable with a callable return method.
 
 [SubscriptionOverlap](subscription-overlap.ts) permits one outstanding
 pull and two concurrent events. Either event can finish first. Each has a

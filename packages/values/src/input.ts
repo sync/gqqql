@@ -1,6 +1,7 @@
 import {
   Kind,
   type Argument,
+  type ConstValue,
   type Field,
   type FragmentSpread,
   type InputValueDefinition,
@@ -32,8 +33,29 @@ import {
   type ValueMap,
 } from './result';
 
+// @ref LLP 0009#operation-recipes
+export const prepareDefault = Symbol();
+export const completeDefault = Symbol();
+export const isNullOneOfVariable = Symbol();
+
+// NOTE(@kitten): A distinct empty scope identifies prepared adapter defaults through nested and deferred steps.
+const preparedDefaultScope: ValueMap = finishInput(map());
+
+export class InternalDefault {
+  constructor(
+    readonly value: unknown,
+    readonly error?: string,
+  ) {}
+}
+
 interface InputOptions {
+  readonly [isNullOneOfVariable]?: (type: TypeRef, value: unknown) => boolean;
   readonly scalars?: CoercionOptions['scalars'];
+  readonly [completeDefault]?: (literal: ConstValue, value: object, prepared: ConstValue) => void;
+  readonly [prepareDefault]?: (
+    definition: InputValueDefinition,
+    literal: ConstValue,
+  ) => ConstValue | InternalDefault;
   readonly enums?: EnumMappings;
 }
 
@@ -237,9 +259,10 @@ export function coerceVariablesDirect(
         continue;
       }
     }
-    const result = (compiler ??= createInputCompiler(schema, options ?? {})).compileSlot(
-      definition,
-    )(raw);
+    compiler ??= options?.[isNullOneOfVariable]
+      ? inputCompiler(schema, options, options[isNullOneOfVariable])
+      : createInputCompiler(schema, options ?? {});
+    const result = compiler.compileSlot(definition)(raw);
     if (!result.ok) return atInput(result, name);
     if (result.value !== undefined) values[name] = result.value;
   }
@@ -719,7 +742,7 @@ export function compileFieldInputs(
 const defaultCompilers = new WeakMap<Schema, ReturnType<typeof inputCompiler>>();
 
 export function createInputCompiler(schema: Schema, options: InputOptions) {
-  if (options.scalars !== undefined || options.enums !== undefined) {
+  if (options.scalars !== undefined || options.enums !== undefined || options[prepareDefault]) {
     return inputCompiler(schema, options);
   }
   let compiler = defaultCompilers.get(schema);
@@ -727,7 +750,11 @@ export function createInputCompiler(schema: Schema, options: InputOptions) {
   return compiler;
 }
 
-function inputCompiler(schema: Schema, options: InputOptions) {
+function inputCompiler(
+  schema: Schema,
+  options: InputOptions,
+  mappedNull?: InputOptions[typeof isNullOneOfVariable],
+) {
   const objects = new Map<InputObject, Step>();
 
   type FieldSlots = {
@@ -773,7 +800,12 @@ function inputCompiler(schema: Schema, options: InputOptions) {
       values: ValueMap,
       count: number,
     ) {
-      if (selected !== undefined && (values[selected] == null || count !== 1)) {
+      if (
+        selected !== undefined &&
+        (values[selected] == null ||
+          count !== 1 ||
+          mappedNull?.(fields.get(selected)!.type, values[selected]))
+      ) {
         return state.fail(atInput(oneOfError(), selected));
       }
       return finishInput(values);
@@ -955,23 +987,44 @@ function inputCompiler(schema: Schema, options: InputOptions) {
         return required ? state.fail(nullError()) : raw === undefined ? undefined : null;
       }
       const value = nonNull(state, depth, raw, variables, slot);
-      return required && value === null ? state.fail(nullError()) : value;
+      return required && value === null && variables !== preparedDefaultScope
+        ? state.fail(nullError())
+        : value;
     };
   }
 
   function slotStep(definition: Definition): Step {
     const coerce = typeStep(definition.type);
-    const fallback = definition.defaultValue;
-    if (fallback === null) return coerce;
+    const literal = definition.defaultValue;
+    if (literal === null) return coerce;
 
-    let cached: unknown;
+    const prepared =
+      definition.kind === Kind.InputValueDefinition
+        ? options[prepareDefault]?.(definition, literal)
+        : undefined;
+    const scope = prepared === undefined ? EMPTY_VALUES : preparedDefaultScope;
+    const internal = prepared instanceof InternalDefault;
+    const fallback = internal ? literal : (prepared ?? literal);
+    let cached: unknown = internal ? prepared.value : undefined;
     function finish(active: Set<Definition>, value: unknown) {
       active.delete(definition);
-      if (value !== Fail) cached = value;
+      if (value !== Fail) {
+        if (prepared && value !== null && typeof value === 'object') {
+          const type = nullableType(definition.type);
+          if (
+            type.kind === Kind.ListType ||
+            (type.kind === Kind.NamedType &&
+              schema.types.get(type.name)?.kind === Kind.InputObjectType)
+          ) {
+            options[completeDefault]?.(literal!, value, fallback);
+          }
+        }
+        cached = value;
+      }
       return value;
     }
     function deferDefault(state: Coercion, active: Set<Definition>, program?: InputSlot) {
-      return state.defer(coerce, fallback, EMPTY_VALUES, program, value => finish(active, value));
+      return state.defer(coerce, fallback, scope, program, value => finish(active, value));
     }
     return (state, depth, raw, variables, slot) => {
       const literal = raw as Value | undefined;
@@ -986,6 +1039,7 @@ function inputCompiler(schema: Schema, options: InputOptions) {
         return coerce(state, depth, raw, variables, slot);
       }
       if (cached !== undefined) return cached;
+      if (internal && prepared.error) return state.fail(failure(prepared.error));
 
       const active = (state.defaults ??= new Set());
       if (active.has(definition)) return state.fail(failure('Input defaults form a cycle.'));
@@ -995,7 +1049,7 @@ function inputCompiler(schema: Schema, options: InputOptions) {
           ? options.program(definition)
           : undefined;
       if (depth >= maxDepth) return deferDefault(state, active, program);
-      return finish(active, coerce(state, depth + 1, fallback, EMPTY_VALUES, program));
+      return finish(active, coerce(state, depth + 1, fallback, scope, program));
     };
   }
 

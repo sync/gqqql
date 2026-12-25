@@ -96,6 +96,15 @@ Use a private slot or symbol for metadata owned by a wrapper. Keep the
 weak associations defined below where two existing AST representations
 need to preserve their identities.
 
+- Keep list and non-null wrappers distinct in declarations so checking either
+  wrapper first preserves the input or output type of the other. Use erased
+  private members for this distinction. `getNullableType` removes only the
+  outer non-null wrapper, preserves lists and maps nullish arguments to
+  `undefined`. For a nullable type `T`, accept `T | GraphQLNonNull<T>` and
+  return `T` whether the caller supplies or infers the type argument.
+  Check the [source types](../packages/graphql-js/src/schema/__tests__/types.test-d.ts)
+  and compile the [shim consumer](../bench/compat/probe-types.mts.fixture)
+  against both built declaration formats in `exports:built`.
 - Schema: `GraphQLSchema` and type classes are views over the immutable
   gqqql schema. Public field objects remain writable for Apollo's
   pre-execution instrumentation and Mercurius's `defineResolvers`. Create
@@ -340,6 +349,239 @@ declaration dependency graphs acyclic at those boundaries.
 
 ### Variable and argument adaptation
 
+Apply defaults to omitted arguments and input fields, including absent
+variables. Preserve explicit nulls. Prefer v17 `default` over the already
+internal `defaultValue`. Clearing `default` exposes the legacy value.
+Keep the standalone `valueFromAST` utility on its legacy contract. It
+reads only `defaultValue` for omitted fields. Argument and directive
+readers must select the v17 rule at every nested object, including when
+an explicit object literal contains a reference to an absent variable.
+Keep lazy SDL reads independent of writes to `defaultValue`. Before choosing
+an input plan, project pending edits, including for standalone variable
+reads. Account for internal composites on edited and untouched definitions.
+When refreshing defaults or sorting a wrapped schema, preserve the profile
+and recompute inherited policies from the [original field policy
+declarations](0007-schema.guide.md#schema-model).
+
+Coerce `default.literal` as a literal and `default.value` as input through
+nested lists and input objects. Skip undefined object members before
+rejecting unknown keys. Treat explicit `{ value: undefined }`, list holes
+and undefined items as null at nullable positions and reject them at
+required positions. Consume the iterator once per external list position,
+including an array's overridden iterator. Materialize indexed getters
+even for the standard array iterator. Preserve the result or exception
+from iterator lookup and consumption across retries of the same default.
+A sibling edit cannot turn an interrupted generator into a valid empty list.
+Replacing the default or its type starts a new read.
+Two sibling positions can use the same
+iterable and receive different items. Key replay by the original iterable
+and the path of input field names and list indices. A field's index can
+change when sorting a schema. Invoke it with its original receiver even
+if the method shadows `call`. Without an iterator, try singleton coercion.
+Keep indexed array handling for legacy internal values. Check OneOf cardinality
+before coercion and require a non-null result after scalar hooks and after
+mapping enum names to application values. Check the selected field itself,
+so a list containing a nullable item remains a valid selection. Report a
+failed variable mapping as a request error before any resolver runs, even
+if the variable only appears on a skipped field. Keep default argument
+failures scoped to their field. GraphQL.js 17.1 silently omits a nullable request variable
+in this case. Keep the post-coercion OneOf check for both defaults and
+variables (Spec §3.10.1).
+
+Accept bigint values through the shim's Int and Float input methods,
+including external defaults, when conversion to a finite number is exact.
+Apply the ordinary signed 32-bit bound for Int. Preserve native variable
+coercion rules and the ID scalar's string conversion.
+
+Print external enum names and preserve signed zero at runtime while printing
+zero. Use JavaScript string spelling for numeric IDs. Quote exponents in
+SDL because they reparse as Float, which ID rejects. This differs from
+GraphQL.js 17.1 printing and preserves the resolver ID.
+
+GraphQL.js 17.1 accepts a null result from a custom scalar hook on a
+non-null schema default whose input was present and non-null. Preserve
+that result in validation, standalone readers and resolver arguments.
+Keep rejecting raw null at required positions, undefined hook results
+and post-coercion nulls in OneOf. Explicit request inputs and variable
+definitions retain native non-null checks.
+
+Preserve legacy-only defaults as legacy-only across extensions, sorting
+and configuration round trips. A printable placeholder is private to the
+printer. Exposing it through a view's `default.literal` would give it
+precedence over the original internal value when rebuilding the schema.
+During validation, collect default projection failures as GraphQL errors
+and discard any incomplete schema. Check the remaining custom scalars even
+when projection already failed. Report each failure with its field argument,
+input field or directive argument coordinate. The standalone readers wrap
+coercion failures in a public GraphQLError with the original cause.
+Only remember successful validation. Repeat the revision check after scalar
+validation. A hook can invalidate or repair a default that projection
+already visited. Discard stale errors and rebuild before routing execution.
+Bound validation retries by distinct edited coordinates as for projection.
+
+Honor `assumeValid` on construction, SDL builds and sorting. Extension uses
+its own validation options. If projection rejects an external default on
+an assumed-valid schema, retain a private failure on that input definition.
+Report it through input coercion only on omission. An unrelated selection
+or an explicit argument can still execute. The failure has no printable
+literal. Direct execution continues to skip full native schema validation.
+Recheck rejected external defaults against the copy's input definitions.
+An extension may add a missing field or enum member. Register the affected
+arguments before the next projection so helper reads and execution agree.
+Keep materialized iterator items weakly by input on the failed slot and
+pass them to copies until projection succeeds. An extension that restores
+validation reports each remaining failure once at its original coordinate.
+
+Preserve internal composite identity on omission. Omit undefined members
+and sparse or undefined list positions from the printable legacy literal
+while passing the untouched original to the resolver. Associate a fresh list
+or object literal weakly with its internal value. Mark composites that
+would otherwise undergo enum adaptation so that nested defaults and enum
+lookups do not run again. Apply the same rule to a legacy enum leaf,
+including an omitted field inside a v17 default. Its public name serves
+printing and introspection. Keep the original internal value through
+execution even if the mapping changes. Explicit inputs and v17 enum names
+still follow the live mapping.
+
+Share prepared literals, including single-use inputs, between standalone
+readers and execution. Allocate a slot on the owning argument or field
+only on first use of a v17 default, even if assigned after construction.
+Invalidate it on type or default replacement. Keep the owner and lazy slot
+under a non-enumerable symbol on shim arguments, with a weak fallback for
+foreign records. Share the programmatic argument accessor descriptors.
+Read configuration lazily until a write installs an own data property.
+A copied definition needs its own state.
+
+Share the coerced programmatic list or input object between helper reads
+and execution, whichever reads first. Give each argument or input field
+a separate occurrence, including singleton lists using the same parsed
+literal. Associate successful native default containers weakly with that
+occurrence. After public adaptation, reuse the result under its public
+type while its enum mappings and omitted field values stay the same.
+Inspect only the newly coerced result on authored input paths. Record
+omissions by position and treat scalar results and legacy values as opaque.
+Do not read back an object already exposed to the caller. Multiple
+parents in one execution can revisit the same native default. When
+publishing a native result for the first time, copy the authored list
+and object containers while preserving omitted field values and opaque
+leaves. Keep explicit request values outside this cache. Lists of scalars
+with a prepared default also need this identity check before taking the
+scalar shortcut.
+
+When a programmatic default omits a field with an SDL composite default,
+use the field definition's prepared occurrence to share the nested
+result. Keep distinct definitions separate even for a shared Boolean
+coerced to a singleton list. Reuse the same child across enclosing
+arguments and directives without merging their outer containers. Recheck
+live enum mappings and further omissions on the same traversal stack.
+An actual change in a child must invalidate each enclosing result.
+Keep opaque scalar results outside container completion.
+
+After native completion, allow reuse by default occurrence and exact
+public type without another dependency walk only when every input field
+was authored, no enum was visited and field lookup is ordinary. Require
+own data properties for the field entries, field types and wrapper types
+that agree with the ordinary reads. A failed probe, a getter, an omission
+or even an identity enum mapping requires the live dependency check.
+A helper read alone cannot establish eligibility.
+
+Use the field map from the first preparation of a helper default for
+coercion in that same read. Collect the field types observed during
+coercion or adaptation for dependency checks and copying. Neither cache
+bookkeeping nor publishing a detached result may call `getFields()` again.
+Discard the field maps and observed field types after the traversal.
+Retain the distinct input object types needed to check that field lookup
+is still ordinary before reuse, including between parents in one execution.
+A new override requires ordinary adaptation and its errors must propagate.
+Skip the additional custom scalar validation pass when the schema has no
+custom scalars.
+
+Replacing a lazy SDL default also invalidates its getter result. A warmed
+SDL composite can depend on omitted fields several levels below it.
+Invalidate lazy reads on an input field edit within the same view,
+before the next projection.
+Share the refreshed value across standalone readers and the public getter.
+When a cleared fallback is resolved within another input, save the selected
+shared result after checking its dependencies.
+Keep explicit legacy writes and already coerced scalar occurrences intact.
+An override can hide a lazy SDL fallback without severing its dependency
+on input fields. Track the input revision at the start of each lazy read,
+including reads of a copied fallback. An edit during coercion invalidates
+the result for the next read.
+
+Track edits by coordinate in the owning view and key edited bindings
+weakly by argument. Copy the caller's legacy value or original lazy
+literal independently of a replacement. Clearing the replacement on a
+copy must expose the same fallback without retaining the original schema
+or running hooks during copying. Preserve SDL origin and occurrences on
+legacy writes under an active literal across extension, sorting and
+reconstruction. On successful reprojection, refresh resolver routing and
+clear the pending edits. For a cleared input object or list of input
+objects, keep the original SDL literal alongside the cached fallback.
+Print its omitted fields as omitted. Reuse the coerced object on copies
+until an input field changes. Only a caller write to `defaultValue` makes
+that fallback independent of input edits.
+
+Each view tracks these cleared defaults by schema coordinate until a
+replacement or explicit legacy write removes them, or the view is released.
+On the first input edit of a copied view, include inherited fallbacks
+even if the caller has never read their arguments. A copied binding carries
+the literal and cached value without retaining the source view.
+Do not replay scalar hooks inside this already internal snapshot during
+validation. Expand uncached fallbacks on the enclosing traversal stack
+so that active definitions remain visible across cleared fields.
+
+Only commit a projection if the edit revision stayed unchanged.
+Collect projection errors through the end of the pass even for readers
+that throw. A later callback may repair an earlier failure. Throw the
+first stable cause on those routes and report all stable diagnostics on
+the validation route. An iterator
+can edit a field already visited, including while extending or sorting the
+schema. Retry with the pending edits and reuse prepared iterables. Allow
+one retry per distinct changed coordinate to cover chains of edits. If
+callbacks keep changing the defaults beyond that bound, report a schema
+error and retain the edits for repair. Discard diagnostics collected by
+an invalidated pass. Report all errors still present on the stable pass,
+including independent failures on other coordinates.
+Programmatic configs project once. Rebuild the schema for config changes
+after validation, printing or execution.
+
+Traverse external defaults, literal projections and standalone reads on
+an explicit stack. Object frames carry child types and assemble results
+in field order. Schedule omitted v17 defaults on the same stack. Keep
+lookups and active objects and definitions local to the traversal. Reject
+cycles on the current path while permitting shared siblings. Traverse
+opaque scalar inputs, untyped fallbacks and printer-hook literals iteratively.
+For external scalars without a printer hook, omit undefined record members,
+print missing array positions and nonfinite numbers as null and convert
+iterables to lists. Cache a successful projection on its scalar occurrence.
+
+Native Boolean literals may be shared. Key the private runtime tree weakly
+by its input definition and give each Boolean position a distinct occurrence,
+even within a list or object. Reuse unchanged branches. The shim input plan
+supplies this tree to the [input compiler](0009-execution.guide.md#operation-recipes).
+For each custom scalar default, associate its external input or literal
+with a fresh schema node. Never attach it to a shared constant or a node
+supplied by a scalar hook. Pass a caller's literal node to the literal
+hook. Schema validation checks scalar inputs independently of the first
+runtime read. Reuse successful runtime coercions per scalar instance
+across both readers and execution, whichever runs first. Only printing
+or introspection may request the scalar's printable literal. Its shape,
+including a list or null, has no effect on runtime coercion.
+For scalar printing, `valueToLiteral` takes external inputs. Print legacy
+internal defaults through `coerceOutputValue` even when the scalar supplies
+both hooks. This preserves the GraphQL.js 17.1 distinction between the
+two forms and avoids passing an internal object to an external input hook.
+Mark default roots containing a scalar printer weakly. On extension or
+sorting, rebind those printers to the new schema. Copy just the affected
+literal paths. Preserve internal identity and share prepared input and the
+untyped fallback so a one-shot iterator need not run again. Resolve the
+copy's live hook at print time, including during introspection.
+Hold both the schema node and scalar keys weakly so extension views can
+use independent hooks. Leave request literals outside this cache. If an
+external scalar cannot be printed, keep the input available to execution
+and surface the conversion error when reading its printable value.
+
 Coerce inputs natively and give application callbacks a fresh, writable
 outer argument record. Adapt lists and input objects at the boundary.
 Bound call-stack use independently of input depth. Visit only supplied
@@ -385,8 +627,10 @@ a supplied enum ends the proof, even when the enum currently maps to
 its public name. Require the original object as the result.
 Disable the proof with custom scalar hooks because unchecked operations
 can pass caller-owned objects to composite positions. Only the engine's
-readonly input can bypass a later walk. Never retain a projected copy
-or a traversal map on the layout.
+readonly input can bypass a later walk. For a completed schema default,
+the same layout may also remember its already shared stable value under
+the native reference and exact public type, including for a scalar list.
+Never retain a request-specific projected copy or traversal map there.
 
 Finish reading raw sources and constructing signatures before projecting
 variables so getters can affect live mappings. Track a single non-scalar
@@ -413,7 +657,9 @@ membership sets on return. When importing programmatic directives, index
 the first declaration per name only if there are extension nodes.
 
 Treat every document as readonly after handoff. Convert a foreign document
-per call. Retain conversions, routes, checks and
+per request. In [split execution](#subscription-boundary) the prepared
+subscription owns its conversion and routing through all source and event
+calls. Across independent requests retain conversions, routes, checks and
 [operation recipes](0009-execution.guide.md#operation-recipes) only for
 parser-owned roots. Never register a caller root as a parser view during
 conversion. Test both a fresh parse and a spread of its document.
@@ -510,6 +756,57 @@ Preserve the caller’s cause across cleanup failures and reject aborted
 pulls with the signal’s reason.
 Retain pathless native setup errors for returned errors as for thrown
 source failures. Event field failures carry their response path.
+
+For hosts that allocate loaders per event, expose `validateSubscriptionArgs`,
+`createSourceEventStream` and `executeSubscriptionEvent` at the root and
+execution entries. Keep `subscribe` on its managed stream with a single
+application context. A split host owns iteration, ordering, cancellation
+and cleanup of the raw source. Opening returns the original async iterable
+without acquiring its iterator. While opening is pending, observe abort
+on a private dependent signal. Settle cancellation immediately with a
+pathless setup error. Release the listener on settlement. If a source
+arrives after cancellation, acquire its iterator once and call its optional
+`return` without pulling. Ignore late failures. Once handed to the caller,
+the source remains under caller control even on abort.
+Executing an event requires no open source.
+
+Assert schema validity before selecting an operation or coercing inputs.
+After document validation, select a subscription, coerce variables and
+collect its single root with [native preparation](0009-execution.guide.md#subscription-source-failures).
+Return selection and input errors before calling the source. Throw a
+`GraphQLError` for a selected query or mutation. Keep native inputs separate
+from the public enum projection. During split preparation, capture supplied
+values as coercion reads them. Build source metadata from those reads,
+preserving the distinction between absent and explicitly undefined values.
+Keep the original map as `rawVariableValues`. Associate preparation weakly with the
+fresh variable values object so spreading the outer arguments preserves
+it. Require the same schema, document, operation selector and operation
+node. Never key preparation by caller-owned raw variables or coerce them
+again. Keep foreign conversions and their structural routes local to
+this preparation. Rebind live resolver hooks on each call.
+
+Bind a fresh adapter for each explicit call, including abstract callbacks,
+root metadata, paths, completion hooks and the external abort signal.
+Track the whole asynchronous abstract resolution chain for
+`asyncWorkFinished`. After each suspension check the field signal before
+invoking an object predicate or expanding concrete routes. Abort can settle
+the result while completion notification still waits for pending work.
+
+For a subscription with `@experimental_disableErrorPropagation`, set
+`errorPropagation` to false and request [local field errors](0009-execution.guide.md#subscription-source-failures)
+for both managed and split events. Select the mode from the operation once.
+The directive is experimental and must be declared for document validation.
+Keep ordinary GraphQL propagation for subscriptions without this opt-in.
+
+Use the same per-event execution limits and error adaptation as managed
+subscriptions. A failed event cannot consume another event’s budget.
+The [split tests](../packages/graphql-js/src/__tests__/execution.subscription.test.ts)
+check context isolation, input reuse, overlapping callbacks and host
+ownership. [SubscriptionSource](../packages/execution/tla/README.md#subscription-events)
+checks the pending setup race and late disposal.
+[SubscriptionOverlap](../packages/execution/tla/README.md#subscription-events)
+continues to cover the managed scheduler. A host’s explicit calls impose
+no new scheduling transitions on that model.
 
 ### Lexer comment limits
 
