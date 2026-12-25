@@ -233,6 +233,19 @@ test('overlap: refuses a patch from a fragment that does not select its field', 
   assert.equal(returned, 1);
 });
 
+test('overlap: refuses an incremental delivery that starts without more payloads', async () => {
+  const { source } = overlapCases.find(({ name }) => name === 'siblings, the first finishing first')!;
+  const { native } = executors(source);
+  const ending: Execute = async root => {
+    const delivery = await native(root);
+    return { ...delivery, initialResult: { ...delivery.initialResult, hasNext: false } };
+  };
+  await assert.rejects(
+    observeOverlap(ending, overlapRoot(), ['slow', 'late'], selectedFields(source)),
+    /no payload follows the last one/,
+  );
+});
+
 test.each(differentialSeeds(200))('overlap: generated operation with seed %i', async seed => {
   const { source, gates } = generateOverlap(seed);
   const { native, shim: compatible, stock: reference } = executors(source);

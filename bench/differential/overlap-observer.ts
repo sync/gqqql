@@ -134,7 +134,7 @@ export async function observeOverlap(
 
   let failure: unknown;
   let ended = false;
-  let open = true;
+  let open = initialResult.hasNext === true;
   const reading = (async () => {
     for (;;) {
       const step: IteratorResult<OverlapPayload> = await subsequentResults.next();
