@@ -10,10 +10,19 @@ import {
   type TypeSystemDefinition,
 } from '@gqqql/ast';
 import type { Schema, TypeDefinition } from '@gqqql/schema';
-import { importSchemaConfig } from '@gqqql/schema/internal';
+import {
+  fieldPolicyDeclarations,
+  importSchemaConfig,
+  profileSchemaFromSDL,
+  schemaDefinition,
+  schemaDocumentDefinitions,
+  schemaProfile,
+  selectDirectives,
+} from '@gqqql/schema/internal';
 import { toNativeNode, type ConstDirectiveNode } from '../language/index';
 import type { GraphQLSchema } from './schema';
 import {
+  argumentCoordinate,
   getNamedType,
   isEnumType,
   isInputObjectType,
@@ -32,7 +41,15 @@ import {
   type GraphQLType,
 } from './types';
 import { specifiedDirectives, standardDirectives } from './builtins';
-import { literalValue } from './values';
+import { GraphQLError } from '../error';
+import {
+  copyPrinters,
+  defaultLiteral,
+  hasScalarPrinter,
+  invalidDefault,
+  internalDefault,
+  needsDefaultPlan,
+} from './values';
 
 type Children =
   | { types: Iterator<GraphQLNamedType>; owner?: GraphQLObjectType | GraphQLInterfaceType }
@@ -156,34 +173,61 @@ function deprecated(node: Owner & { deprecationReason?: string | null }) {
   return applications(node, reason == null ? undefined : 'deprecated', 'reason', reason);
 }
 
-function input(value: GraphQLArgument): InputValueDefinition {
-  const supplied = value.default;
-  const defaultValue = supplied?.literal
-    ? toNativeNode(supplied.literal)
-    : literalValue(supplied ? supplied.value : value.defaultValue, value.type);
+type ProjectInput = (value: GraphQLArgument) => InputValueDefinition;
+
+function projectDefault(
+  value: GraphQLArgument,
+  errors?: GraphQLError[],
+  assumeValid?: boolean,
+): ConstValue | null {
+  try {
+    return defaultLiteral(value) ?? null;
+  } catch (cause) {
+    if (assumeValid) return invalidDefault(value);
+    if (!errors) throw cause;
+    errors.push(
+      new GraphQLError(
+        'Invalid default value for "' +
+          argumentCoordinate(value) +
+          '" of type "' +
+          value.type +
+          '".',
+        { cause },
+      ),
+    );
+    return null;
+  }
+}
+
+function input(
+  value: GraphQLArgument,
+  errors?: GraphQLError[],
+  assumeValid?: boolean,
+): InputValueDefinition {
   return {
     kind: Kind.InputValueDefinition,
     name: value.name,
     description: description(value.description),
     directives: deprecated(value),
     type: typeRef(value.type),
-    defaultValue: defaultValue ?? null,
+    defaultValue: projectDefault(value, errors, assumeValid),
   };
 }
 
-function field(value: GraphQLField): FieldDefinition {
+function field(value: GraphQLField, project: ProjectInput): FieldDefinition {
   return {
     kind: Kind.FieldDefinition,
     name: value.name,
     description: description(value.description),
     directives: deprecated(value),
     type: typeRef(value.type),
-    arguments: value.args.map(input),
+    arguments: value.args.map(project),
   };
 }
 
 function definition(
   type: GraphQLNamedType,
+  project: ProjectInput,
   extension?: TypeDefinition['directives'],
 ): TypeDefinition {
   const common = {
@@ -210,7 +254,7 @@ function definition(
       ...common,
       kind: Kind.InputObjectType,
       directives: extension ?? applications(type, type.isOneOf ? 'oneOf' : undefined),
-      fields: extension ? EMPTY : Object.values(type.getFields()).map(input),
+      fields: extension ? EMPTY : Object.values(type.getFields()).map(project),
     };
   }
 
@@ -243,21 +287,41 @@ function definition(
     kind: isObjectType(type) ? Kind.ObjectType : Kind.InterfaceType,
     directives,
     interfaces: extension ? EMPTY : type.getInterfaces().map(type => type.name),
-    fields: extension ? EMPTY : Object.values(type.getFields()).map(field),
+    fields: extension ? EMPTY : Object.values(type.getFields()).map(value => field(value, project)),
   };
 }
 
 // @ref LLP 0011#shapes-at-the-boundary-decided
-export function programmaticSchema(schema: GraphQLSchema, roots: Schema['roots']): Schema {
-  return importSchemaConfig(
+export function programmaticSchema(
+  schema: GraphQLSchema,
+  roots: Schema['roots'],
+  errors?: GraphQLError[],
+  assumeValid?: boolean,
+) {
+  let internalDefaults = false;
+  let scalarPrinters = false;
+  const native = importSchemaConfig(
     { roots, description: schema.description ?? null },
-    definitions(schema),
+    definitions(schema, value => {
+      const definition = input(value, errors, assumeValid);
+      if (definition.defaultValue && needsDefaultPlan(definition.defaultValue)) {
+        internalDefaults = true;
+      }
+      if (definition.defaultValue && hasScalarPrinter(definition.defaultValue)) {
+        scalarPrinters = true;
+      }
+      return definition;
+    }),
     { project: true, directives: applications(schema) },
     'grouped',
   );
+  return { native, internalDefaults, scalarPrinters };
 }
 
-function* definitions(schema: GraphQLSchema): Iterable<TypeSystemDefinition> {
+function* definitions(
+  schema: GraphQLSchema,
+  project: ProjectInput,
+): Iterable<TypeSystemDefinition> {
   for (const node of schema.extensionASTNodes) {
     const directives = applied(node);
     if (directives?.length) {
@@ -272,10 +336,10 @@ function* definitions(schema: GraphQLSchema): Iterable<TypeSystemDefinition> {
   }
 
   for (const type of Object.values(schema.getTypeMap())) {
-    yield definition(type);
+    yield definition(type, project);
     for (const node of type.extensionASTNodes) {
       const directives = applied(node);
-      if (directives?.length) yield definition(type, directives);
+      if (directives?.length) yield definition(type, project, directives);
     }
   }
   const list = schema.getDirectives();
@@ -292,7 +356,7 @@ function* definitions(schema: GraphQLSchema): Iterable<TypeSystemDefinition> {
           directives: deprecated(directive),
           locations: directive.locations,
           repeatable: directive.isRepeatable,
-          arguments: directive.args.map(input),
+          arguments: directive.args.map(project),
         };
     const nodes = directive.extensionASTNodes;
     if (nodes.length) {
@@ -318,4 +382,79 @@ function* definitions(schema: GraphQLSchema): Iterable<TypeSystemDefinition> {
       }
     }
   }
+}
+
+// @ref LLP 0011#variable-and-argument-adaptation
+export function refreshDefaults(
+  schema: Schema,
+  changes: ReadonlyMap<string, GraphQLArgument> | GraphQLSchema,
+  errors?: GraphQLError[],
+  assumeValid?: boolean,
+) {
+  let internalDefaults = false;
+  let scalarPrinters = false;
+  function replace(parent: string, input: InputValueDefinition): InputValueDefinition {
+    let result = input;
+    if ('getType' in changes) {
+      if (input.defaultValue && hasScalarPrinter(input.defaultValue)) {
+        result = { ...input, defaultValue: copyPrinters(input.defaultValue, changes) };
+      }
+    } else {
+      const replacement = changes.get(parent + '.' + input.name);
+      if (replacement) {
+        result = { ...input, defaultValue: projectDefault(replacement, errors, assumeValid) };
+      }
+    }
+    if (result.defaultValue && hasScalarPrinter(result.defaultValue)) scalarPrinters = true;
+    const prepared = result.defaultValue && internalDefault(result.defaultValue);
+    if (prepared?.error && !assumeValid && !('getType' in changes)) {
+      const error = new GraphQLError(prepared.error);
+      if (!errors) throw error;
+      errors.push(error);
+      return { ...result, defaultValue: null };
+    }
+    if (result.defaultValue && needsDefaultPlan(result.defaultValue)) internalDefaults = true;
+    return result;
+  }
+  function update(node: TypeSystemDefinition): TypeSystemDefinition {
+    switch (node.kind) {
+      case Kind.ObjectType:
+      case Kind.InterfaceType:
+        return {
+          ...node,
+          fields: node.fields.map(field => ({
+            ...field,
+            arguments: field.arguments.map(arg => replace(node.name + '.' + field.name, arg)),
+          })),
+        };
+      case Kind.InputObjectType:
+        return { ...node, fields: node.fields.map(field => replace(node.name, field)) };
+      case Kind.DirectiveDefinition:
+        return { ...node, arguments: node.arguments.map(arg => replace('@' + node.name, arg)) };
+      default:
+        return node;
+    }
+  }
+  const native = rebuildSchema(schema, nodes => nodes.map(update));
+  return { native, internalDefaults, scalarPrinters };
+}
+
+export function rebuildSchema(
+  schema: Schema,
+  transform: (nodes: readonly TypeSystemDefinition[]) => readonly TypeSystemDefinition[],
+  compare?: (a: string, b: string) => number,
+) {
+  const facts = schemaDocumentDefinitions(schema);
+  const root = facts.some(node => node.kind === Kind.Schema && !node.extension)
+    ? undefined
+    : schemaDefinition(schema);
+  const definitions = transform(root ? [root, ...facts] : facts);
+  const native = profileSchemaFromSDL(
+    { kind: Kind.SchemaDocument, definitions },
+    schemaProfile(schema),
+    fieldPolicyDeclarations(schema),
+  );
+  const directives = [...schema.directives.keys()];
+  if (compare) directives.sort(compare);
+  return selectDirectives(native, directives);
 }

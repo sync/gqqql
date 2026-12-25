@@ -1,14 +1,18 @@
 import { atInput } from '../result';
 import {
   argumentLayout,
+  compileArgumentCoercion as compileInternalArguments,
   coerceVariables,
   compileFieldInputs,
   compileVariableArguments,
   coerceVariableArguments,
   InputPlan,
   isConstant,
+  isNullOneOfVariable,
+  prepareDefault,
+  completeDefault,
 } from '../internal';
-import { Kind } from '@gqqql/ast';
+import { Kind, type TypeRef } from '@gqqql/ast';
 import { parse, parseType, parseValue } from '@gqqql/query-parser';
 import { parseWithFragmentArguments } from '@gqqql/query-parser/internal';
 import { rootType, schemaFromSDL } from '@gqqql/schema/internal';
@@ -372,6 +376,24 @@ describe('coercion plans', () => {
     }
   });
 
+  it('checks mapped OneOf variable members before returning variables without changing native values', () => {
+    const op = parse('query($x: Choice = {color: RED}) { sample(choice: $x) }').definitions[0];
+    if (op.kind !== Kind.Operation) throw new Error('Expected operation');
+    const options = {
+      [isNullOneOfVariable]: (type: TypeRef, value: unknown) =>
+        type.kind === Kind.NamedType && value === 'RED',
+    };
+    for (const raw of [{}, { x: { color: 'RED' } }]) {
+      expect(coerceVariables(schema, op.variables, raw, options)).toMatchObject({
+        ok: false,
+        error: { extensions: { inputPath: ['x', 'color'] } },
+      });
+      expect(value(coerceVariables(schema, op.variables, raw))).toEqual({ x: { color: 'RED' } });
+    }
+    const valid = { x: { color: 'BLUE' } };
+    expect(value(coerceVariables(schema, op.variables, valid, options))).toEqual(valid);
+  });
+
   it('checks OneOf before and after substitution', () => {
     const plan = plans('query($color: Color) { sample(choice: { color: $color }) }');
     for (const raw of [{}, { color: null }]) {
@@ -431,6 +453,96 @@ describe('coercion plans', () => {
       ok: false,
       error: { cause },
     });
+  });
+
+  it('associates only completed default containers with their original occurrence', () => {
+    const local = schemaFromSDL(
+      parseSchema('input Box { n: Int } type Query { f(x: Box = {n:0}): Int }'),
+    );
+    const args = rootType(local, 'query')!.fieldMap.get('f')!.arguments;
+    const complete = vi.fn();
+    const prepared = { ...args[0].defaultValue! };
+    const options = {
+      [prepareDefault]: () => prepared,
+      [completeDefault]: complete,
+    };
+    const plan = compileInternalArguments(local, args, variableArguments('x: $x'), options);
+    expect(complete).not.toHaveBeenCalled();
+    expect(value(plan.coerce({ x: { n: 5 } })).x).toEqual({ n: 5 });
+    expect(complete).not.toHaveBeenCalled();
+    const first = value(plan.coerce({})).x;
+    expect(value(plan.coerce({})).x).toBe(first);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete.mock.calls[0][0]).toBe(args[0].defaultValue);
+    expect(complete.mock.calls[0][1]).toBe(first);
+    expect(complete.mock.calls[0][2]).toBe(prepared);
+  });
+
+  it('prepares schema default occurrences without changing variable or request literals', () => {
+    const local = schemaFromSDL(
+      parseSchema('scalar Token type Query { f(x: Token = true, y: Token = true): Int }'),
+    );
+    const args = rootType(local, 'query')!.fieldMap.get('f')!.arguments;
+    const shared = args[0].defaultValue;
+    expect(args[1].defaultValue).toBe(shared);
+    const coerceLiteral = vi.fn((node: unknown) => node);
+    const options = {
+      scalars: new Map([['Token', { coerceLiteral }]]),
+      [completeDefault]: vi.fn(),
+      [prepareDefault]: vi.fn((definition, literal) => {
+        expect(args).toContain(definition);
+        expect(literal).toBe(shared);
+        return { ...literal };
+      }),
+    };
+    const plan = compileInternalArguments(local, args, [], options);
+    expect(coerceLiteral).not.toHaveBeenCalled();
+    const first = value(plan.coerce());
+    expect(first.x).toEqual(shared);
+    expect(first.x).not.toBe(shared);
+    expect(first.y).not.toBe(first.x);
+    expect(options[completeDefault]).not.toHaveBeenCalled();
+    expect(value(plan.coerce()).x).toBe(first.x);
+    expect(args[0].defaultValue).toBe(shared);
+    const explicit = compileInternalArguments(
+      local,
+      args,
+      variableArguments('x: true, y: true'),
+      options,
+    );
+    expect(value(explicit.coerce()).x).toBe(shared);
+    const op = parse('query($x: Token = true) { f(x: $x) }').definitions[0];
+    if (op.kind !== Kind.Operation) throw new Error('Expected operation');
+    expect(value(coerceVariables(local, op.variables, {}, options)).x).toBe(shared);
+  });
+
+  it('isolates prepared scalar defaults from ordinary non-null coercion', () => {
+    const local = schemaFromSDL(
+      parseSchema('scalar Token type Query { f(x: Token! = true): Int }'),
+    );
+    const args = rootType(local, 'query')!.fieldMap.get('f')!.arguments;
+    const scalars = new Map([['Token', { coerceLiteral: () => null }]]);
+    const options = {
+      scalars,
+      [prepareDefault]: (
+        _definition: unknown,
+        literal: NonNullable<(typeof args)[0]['defaultValue']>,
+      ) => literal,
+    };
+    expect(compileInternalArguments(local, args, [], { scalars }).coerce().ok).toBe(false);
+    expect(value(compileInternalArguments(local, args, [], options).coerce()).x).toBeNull();
+    for (const raw of ['true', 'null']) {
+      const explicit = compileInternalArguments(
+        local,
+        args,
+        variableArguments('x: ' + raw),
+        options,
+      );
+      expect(explicit.coerce().ok).toBe(false);
+    }
+    const op = parse('query($x: Token! = true) { f(x: $x) }').definitions[0];
+    if (op.kind !== Kind.Operation) throw new Error('Expected operation');
+    expect(coerceVariables(local, op.variables, {}, options).ok).toBe(false);
   });
 
   it('reuses constant and default coercion across evaluations', () => {

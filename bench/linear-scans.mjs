@@ -141,3 +141,33 @@ for (const n of [2, 128]) {
   measure('reserved/' + n, () => validateSchema(invalid, ['typeNameNotBuiltin']),
     issues => assert.equal(issues.length, 1));
 }
+
+for (const count of [1, 128]) {
+  const int = shim.GraphQLInt;
+  const list = type => new shim.GraphQLList(type);
+  const part = new shim.GraphQLInputObjectType({ name: 'Part', fields: { a: { type: int }, b: { type: int } } });
+  const box = new shim.GraphQLInputObjectType({ name: 'Box', fields: { ids: { type: list(int) }, inner: { type: part } } });
+  const parts = sequence(32, i => ({ a: i, b: i + 1 }));
+  const value = { ids: sequence(32, i => i), inner: parts[0] };
+  const source = '{ids:[' + value.ids.join(',') + '],inner:{a:0,b:1}}';
+  const parents = sequence(count, () => ({}));
+  const read = x => x.ids[31] + x.inner.b;
+  for (const [name, arg, result] of [
+    ['explicit', { type: box }, read],
+    ['external', { type: box, default: { value } }, read],
+    ['literal', { type: box, default: { literal: shim.parseConstValue(source) } }, read],
+    ['list', { type: list(part), default: { value: parts } }, x => x[31].b],
+  ]) {
+    const f = { type: int, args: { x: arg }, resolve: (_, args) => result(args.x) };
+    const host = new shim.GraphQLObjectType({ name: 'Host', fields: { f } });
+    const hosts = { type: list(host), resolve: () => parents };
+    const query = new shim.GraphQLObjectType({ name: 'Query', fields: { hosts } });
+    const schema = new shim.GraphQLSchema({ query });
+    const document = shim.parse(name === 'explicit' ? '{hosts{f(x:' + source + ')}}' : '{hosts{f}}');
+    measure('defaults/' + count + '/' + name, () => shim.executeSync({ schema, document }), response => {
+      assert.equal(response.errors, undefined);
+      assert.equal(response.data.hosts.length, count);
+      assert(response.data.hosts.every(row => row.f === 32));
+    });
+  }
+}

@@ -3,6 +3,7 @@ import {
   Kind,
   type Directive as AppliedDirective,
   type InputValueDefinition,
+  type ConstValue,
   type TypeRef,
 } from '@gqqql/ast';
 import type { Directive, Field, Schema } from '@gqqql/schema';
@@ -42,6 +43,10 @@ import {
   viewFields,
   members,
   defaultParser,
+  registerViewDefault,
+  defaultSlot,
+  ownArgument,
+  resetDefault,
   type DirectiveLocation,
   type GraphQLArgument,
   type GraphQLEnumValue,
@@ -53,7 +58,7 @@ import {
   type GraphQLOutputType,
   type GraphQLType,
 } from './types';
-import { readLiteral } from './values';
+import { internalDefault, RejectedDefault, readLiteral, runtimeDefault } from './values';
 
 type WithDirectives = { readonly directives: readonly AppliedDirective[] };
 function stringArgument(directive: AppliedDirective | undefined, argument: string) {
@@ -73,24 +78,24 @@ function lazyDefault(
   argument: GraphQLArgument,
   key: 'default' | 'defaultValue',
   read: () => unknown,
+  changed: (key: 'default' | 'defaultValue') => void,
 ) {
   let initialized = false;
   let value: unknown;
   Object.defineProperty(argument, key, {
     get() {
       if (!initialized) {
+        if (key === 'defaultValue') return read();
         value = read();
         initialized = true;
       }
       return value;
     },
     set(input) {
-      Object.defineProperty(this, key, {
-        value: input,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      value = input;
+      initialized = true;
+      if (key === 'default') resetDefault(argument);
+      changed(key);
     },
   });
 }
@@ -111,6 +116,9 @@ type Binding = Partial<
       | 'valueToLiteral'
     >
 > & {
+  sdlDefault?: boolean;
+  legacyLiteral?: ConstValue | null;
+  cachedFallback?: unknown;
   extensions: GraphQLField['extensions'];
   isTypeOf?: GraphQLObjectType['isTypeOf'];
   resolveType?: GraphQLInterfaceType['resolveType'];
@@ -118,6 +126,8 @@ type Binding = Partial<
   extensionASTNodes?: readonly { readonly directives?: readonly unknown[] }[];
   value?: unknown;
 };
+
+const editedBindings = new WeakMap<GraphQLArgument, Partial<Binding>>();
 
 // NOTE(@kitten): Keep only caller data and live hooks. Retaining a field or a lazy getter retains its schema.
 export function bindings(
@@ -142,14 +152,15 @@ export function bindings(
     (result ??= new Map(inherited)).set(key, entry);
   }
   function argument(key: string, arg: GraphQLArgument) {
-    const value = supplied && arg.default;
-    retain(
-      key + '.' + arg.name,
-      arg,
-      supplied
-        ? { default: value, ...(!value?.literal && { defaultValue: arg.defaultValue }) }
-        : undefined,
-    );
+    let defaults = editedBindings.get(arg);
+    if (supplied && !defaults) {
+      const value = arg.default;
+      defaults =
+        value && defaultSlot(arg).readSDL
+          ? { sdlDefault: true }
+          : { default: value, defaultValue: arg.defaultValue };
+    }
+    retain(key + '.' + arg.name, arg, defaults);
   }
   if (supplied) retain('', supplied);
   for (const type of types) {
@@ -215,6 +226,14 @@ export function createViews(
   previous?: Map<string, Binding>,
   shareIntrospection = true,
 ) {
+  let changedDefaults: Map<string, GraphQLArgument> | undefined;
+  function pendingDefaults() {
+    return (changedDefaults ??= new Map());
+  }
+  let clearedInputs: Map<string, GraphQLArgument> | undefined;
+  let inheritedInputs = previous;
+  let editRevision = 0;
+  let inputRevision = 0;
   const types = new Map<string, GraphQLNamedType>();
   const directives = new Map<string, GraphQLDirective>();
   let directiveList: readonly GraphQLDirective[] | undefined;
@@ -347,9 +366,12 @@ export function createViews(
     parent: string,
     authored: boolean,
   ): GraphQLArgument {
-    const old = previous?.get(parent + '.' + node.name);
+    const coordinate = parent + '.' + node.name;
+    const old = previous?.get(coordinate);
     const type = ref(node.type) as GraphQLInputType;
     const literal = node.defaultValue;
+    let sdlDefault =
+      literal !== null && (old?.sdlDefault ?? (!old?.default && old?.defaultValue === undefined));
     const result: GraphQLArgument = member(
       {
         name: node.name,
@@ -364,14 +386,98 @@ export function createViews(
       authored,
       old?.astNode,
     );
-    if (literal !== null) {
-      if (!old?.default) {
-        lazyDefault(result, 'default', () => ({ literal: fromNativeNode(literal) }));
-      }
-      if (!old || !('defaultValue' in old)) {
-        lazyDefault(result, 'defaultValue', () => readLiteral(type, literal));
+    ownArgument(result, parent);
+    const legacyLiteral = old && 'legacyLiteral' in old ? (old.legacyLiteral ?? null) : literal;
+    if (old && ('sdlDefault' in old || 'legacyLiteral' in old)) editedBindings.set(result, old);
+    function trackFallback() {
+      if (legacyLiteral && isInputObjectType(getNamedType(type))) {
+        (clearedInputs ??= new Map()).set(coordinate, result);
+        defaultSlot(result).fallback = {
+          literal: legacyLiteral,
+          prepare() {
+            const started = inputRevision;
+            if (revision === started) return { value: coerced };
+            return {
+              literal: runtimeDefault(legacyNode, legacyLiteral),
+              save: value => remember(value, started),
+            };
+          },
+        };
       }
     }
+    function changeViewDefault(property: 'default' | 'defaultValue') {
+      if (property === 'default') sdlDefault = false;
+      const prior = editedBindings.get(result) ?? old;
+      const explicit = property === 'defaultValue' || (prior && 'defaultValue' in prior);
+      editedBindings.set(result, {
+        sdlDefault,
+        default: sdlDefault ? undefined : result.default,
+        cachedFallback: undefined,
+        ...(explicit ? { defaultValue: result.defaultValue } : { legacyLiteral }),
+      });
+      if (!sdlDefault && !result.default && !explicit) trackFallback();
+      else if (clearedInputs?.delete(coordinate)) resetDefault(result);
+      editRevision++;
+      pendingDefaults().set(coordinate, result);
+      if (schema.types.get(parent)?.kind === Kind.InputObjectType) {
+        inputRevision = editRevision;
+        includeClearedInputs();
+      }
+    }
+    lazyDefault(
+      result,
+      'default',
+      () => {
+        if (sdlDefault && literal !== null) {
+          return { literal: fromNativeNode(literal) };
+        }
+        return old?.default;
+      },
+      changeViewDefault,
+    );
+    let coerced = old?.cachedFallback;
+    let revision = coerced === undefined ? -1 : 0;
+    const legacyNode = legacyLiteral === literal ? node : { ...node, defaultValue: legacyLiteral };
+    function remember(value: unknown, started: number) {
+      coerced = value;
+      revision = started;
+    }
+    function readSDL() {
+      // NOTE(@kitten): An iterator or scalar can edit another field during this read.
+      const started = inputRevision;
+      if (legacyLiteral !== null && revision !== started) {
+        remember(readLiteral(type, runtimeDefault(legacyNode, legacyLiteral)), started);
+      }
+      return coerced;
+    }
+    const rejected = literal && internalDefault(literal);
+    if (old?.default && rejected instanceof RejectedDefault) {
+      registerViewDefault(result, { source: old.default, type, lists: rejected.lists });
+      pendingDefaults().set(coordinate, result);
+    } else if (old?.cachedFallback !== undefined) trackFallback();
+    else if (literal !== null) {
+      registerViewDefault(
+        result,
+        old?.default
+          ? { source: old.default, type, literal }
+          : {
+              readSDL,
+              type,
+              get literal() {
+                return runtimeDefault(node, literal);
+              },
+            },
+      );
+    }
+    lazyDefault(
+      result,
+      'defaultValue',
+      () => {
+        const binding = editedBindings.get(result) ?? old;
+        return binding && 'defaultValue' in binding ? binding.defaultValue : readSDL();
+      },
+      changeViewDefault,
+    );
     return result;
   }
 
@@ -577,9 +683,54 @@ export function createViews(
     return result;
   }
 
+  function materializeOwner(key: string) {
+    const owner = key.slice(0, key.indexOf('.'));
+    if (owner.startsWith('@')) void directive(owner.slice(1))?.args;
+    else {
+      const parent = type(owner);
+      if (isInputObjectType(parent) || isObjectType(parent) || isInterfaceType(parent)) {
+        parent.getFields();
+      }
+    }
+  }
+
+  function includeClearedInputs() {
+    // NOTE(@kitten): A copy can receive an input edit before its argument views have been read.
+    if (inheritedInputs) {
+      for (const [key, binding] of inheritedInputs) {
+        if (binding.cachedFallback === undefined) continue;
+        materializeOwner(key);
+      }
+      inheritedInputs = undefined;
+    }
+    if (clearedInputs) {
+      for (const [key, argument] of clearedInputs) changedDefaults!.set(key, argument);
+    }
+  }
+
   const views = config(
     {
       bindings: () => bindings(types.values(), directives.values(), undefined, previous),
+      changes: () => changedDefaults,
+      retryRejected() {
+        if (previous) {
+          for (const [key, binding] of previous) if (binding.default) materializeOwner(key);
+        }
+      },
+      revision: () => editRevision,
+      applied: (revision: number) => {
+        // NOTE(@kitten): A callback may have replaced a default already visited by projection.
+        if (revision !== editRevision) return false;
+        for (const [key, argument] of changedDefaults!) {
+          if (argument.default) continue;
+          const binding = editedBindings.get(argument)!;
+          if (clearedInputs?.has(key)) {
+            editedBindings.set(argument, { ...binding, cachedFallback: argument.defaultValue });
+          } else binding.defaultValue = argument.defaultValue;
+        }
+        changedDefaults = undefined;
+        return true;
+      },
       type,
       directive,
       directives: () =>

@@ -1,5 +1,14 @@
 # @gqqql/validation
 
+## 0.1.1
+
+### Patch Changes
+
+- Updated dependencies (See [#23](https://github.com/kitten/gqqql/pull/23) and [`38e64ef`](https://github.com/kitten/gqqql/commit/38e64ef953ab6342731142992ee2bbffd279d815))
+  - @gqqql/printer@0.1.1
+  - @gqqql/values@0.1.1
+  - @gqqql/schema@0.1.1
+
 ## 0.1.0
 
 ### Minor Changes

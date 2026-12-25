@@ -2,6 +2,8 @@ import { Kind, type Value } from '@gqqql/ast';
 import { print } from './index';
 import { printString } from './strings';
 
+export { projectedScalar } from './projection';
+
 // @ref LLP 0008#custom-scalar-literals
 export function printValuePrefix(literal: Value, limit: number): string {
   let text = '';

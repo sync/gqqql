@@ -44,31 +44,62 @@ function readValue(
     }
     case Kind.List:
     case 'ListValue':
+    case Kind.Object:
+    case 'ObjectValue': {
+      const active = new Set<ValueNode | Value>();
       return foldLists<ValueNode | Value, undefined, unknown>(
         node,
         undefined,
         item => {
-          if (item.kind === Kind.List) return { items: item.items, context: undefined };
-          if (item.kind === 'ListValue') {
-            return { items: nativeList(item) ?? item.values, context: undefined };
+          if (item.kind === Kind.List || item.kind === 'ListValue') {
+            if (active.has(item)) throw new TypeError('Cyclic input literal');
+            active.add(item);
+            const items = item.kind === Kind.List ? item.items : (nativeList(item) ?? item.values);
+            return { items, context: undefined };
+          }
+          if (item.kind === Kind.Object || item.kind === 'ObjectValue') {
+            if (active.has(item)) throw new TypeError('Cyclic input literal');
+            active.add(item);
+            return {
+              items: item.fields.map(field => field.value),
+              context: undefined,
+              finish(values) {
+                active.delete(item);
+                const object = createValueMap();
+                for (let i = 0; i < values.length; i++) {
+                  const name = item.fields[i].name;
+                  object[typeof name === 'string' ? name : name.value] = values[i];
+                }
+                return object;
+              },
+            };
           }
           return { value: readValue(item, variables) };
         },
-        items => items,
+        (items, source) => {
+          active.delete(source);
+          return items;
+        },
       );
-    case Kind.Object:
-    case 'ObjectValue': {
-      const object = createValueMap();
-      for (const field of node.fields) {
-        const name = field.name;
-        object[typeof name === 'string' ? name : name.value] = readValue(field.value, variables);
-      }
-      return object;
     }
   }
 }
 
-export function untypedLiteral(value: unknown): ConstValue | undefined {
+// @ref LLP 0011#variable-and-argument-adaptation
+export function listItems(input: object, external: boolean): readonly unknown[] | undefined {
+  if (!external) return Array.isArray(input) ? input : undefined;
+  const iterator = (input as Iterable<unknown>)[Symbol.iterator];
+  if (typeof iterator !== 'function') return;
+  if (Array.isArray(input) && iterator === Array.prototype.values) {
+    const items: unknown[] = [];
+    for (let i = 0; i < input.length; i++) items.push(input[i]);
+    return items;
+  }
+  return Array.from({ [Symbol.iterator]: () => Reflect.apply(iterator, input, []) });
+}
+
+export function untypedLiteral(value: unknown, external = false): ConstValue | undefined {
+  if (external && value === undefined) return nullValue;
   switch (typeof value) {
     case 'boolean':
       return value ? trueValue : falseValue;
@@ -77,33 +108,49 @@ export function untypedLiteral(value: unknown): ConstValue | undefined {
         const source = String(value);
         return { kind: /^-?\d+$/.test(source) ? Kind.Int : Kind.Float, value: source };
       }
-      return undefined;
+      return external ? nullValue : undefined;
     case 'bigint':
       return { kind: Kind.Int, value: String(value) };
     case 'string':
       return { kind: Kind.String, value, block: false };
     case 'object': {
       if (!value) return nullValue;
-      if (Array.isArray(value)) {
-        return foldLists<unknown, undefined, ConstValue>(
-          value,
-          undefined,
-          item => {
-            if (Array.isArray(item)) return { items: item, context: undefined };
-            const literal = untypedLiteral(item);
-            return literal && { value: literal };
-          },
-          items => ({ kind: Kind.List, items }),
-        );
-      }
-      const fields: { kind: typeof Kind.ObjectField; name: string; value: ConstValue }[] = [];
-      for (const [name, entry] of Object.entries(value)) {
-        if (entry === undefined) continue;
-        const item = untypedLiteral(entry);
-        if (item === undefined) return undefined;
-        fields.push({ kind: Kind.ObjectField, name, value: item });
-      }
-      return { kind: Kind.Object, fields };
+      const active = new Set<object>();
+      return foldLists<unknown, undefined, ConstValue>(
+        value,
+        undefined,
+        item => {
+          if (item !== null && typeof item === 'object') {
+            if (active.has(item)) throw new TypeError('Cyclic input value');
+            active.add(item);
+            const items = listItems(item, external);
+            if (items) return { items, context: undefined };
+
+            const entries = Object.entries(item).filter(([, entry]) => entry !== undefined);
+            return {
+              items: entries.map(([, entry]) => entry),
+              context: undefined,
+              finish(values) {
+                active.delete(item);
+                return {
+                  kind: Kind.Object,
+                  fields: values.map((value, i) => ({
+                    kind: Kind.ObjectField,
+                    name: entries[i][0],
+                    value,
+                  })),
+                };
+              },
+            };
+          }
+          const literal = untypedLiteral(item, external);
+          return literal && { value: literal };
+        },
+        (items, source) => {
+          active.delete(source as object);
+          return { kind: Kind.List, items };
+        },
+      );
     }
     default:
       return undefined;

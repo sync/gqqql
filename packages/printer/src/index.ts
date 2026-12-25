@@ -1,3 +1,4 @@
+import { printableScalar } from './projection';
 import { printString } from './strings';
 import { Kind } from '@gqqql/ast';
 import type {
@@ -245,12 +246,19 @@ function render(node: Node, indent: string): string {
       return renderDirective(node, indent);
     case Kind.Variable:
       return '$' + node.name;
-    case Kind.Int:
+    case Kind.Int: {
+      if (node.value !== '-0') return node.value;
+      const printed = printableScalar(node);
+      return printed ? render(printed, indent) : node.value;
+    }
     case Kind.Float:
     case Kind.Enum:
       return node.value;
-    case Kind.String:
-      return printString(node, indent);
+    case Kind.String: {
+      if (node.value !== '') return printString(node, indent);
+      const printed = printableScalar(node);
+      return printed ? render(printed, indent) : printString(node, indent);
+    }
     case Kind.Boolean:
       return String(node.value);
     case Kind.Null:

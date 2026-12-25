@@ -2,6 +2,7 @@ import {
   defaultMethod,
   directResolver,
   ownedArguments,
+  disableErrorPropagation,
   returnedErrors,
   type DirectColumnAccessor,
   type DirectColumnBinder,
@@ -861,6 +862,10 @@ class SignalScopes {
       const scopes = [...this.#live];
       this.clear();
       for (const scope of scopes) scope.controller.abort();
+      return;
+    }
+    if (boundary.required) {
+      for (const scope of this.#live) this.checkShared(scope);
       return;
     }
     const scopes = this.#byBoundary?.get(boundary);
@@ -5557,7 +5562,17 @@ export class Engine<Context> {
 
   private nullPosition(position: Position): void {
     let nullable = position;
-    while (nullable.required && nullable.parent) nullable = nullable.parent;
+    // @ref LLP 0009#subscription-source-failures
+    if (
+      position.required &&
+      (this.options as ExecutionIntegrationOptions<Context>)[disableErrorPropagation]
+    ) {
+      // NOTE(@kitten): Required positions are absent from the nullable boundary indexes.
+      this.pendingIndex = undefined;
+      this.scannedPending = false;
+    } else {
+      while (nullable.required && nullable.parent) nullable = nullable.parent;
+    }
     nullable.dead = true;
     write(nullable, null);
     let suffixes: Position[] | undefined;

@@ -1,11 +1,17 @@
-import { type OperationKind } from '@gqqql/ast';
-import { introspectSchema, introspectType } from '@gqqql/schema/internal';
-import { type Schema } from '@gqqql/schema';
-import { schemaForUse } from '@gqqql/schema/internal';
+import {
+  Kind,
+  type ConstValue,
+  type InputValueDefinition,
+  type OperationKind,
+  type TypeRef,
+} from '@gqqql/ast';
+import { introspectSchema, introspectType, schemaForUse } from '@gqqql/schema/internal';
+import { validateSchema as validateNativeSchema, type Schema } from '@gqqql/schema';
 import type { SchemaDefinitionNode, SchemaExtensionNode } from '../language/index';
-import { foundation, GraphQLString, specifiedDirectives } from './builtins';
+import { foundation, GraphQLString, specifiedDirectives, specifiedScalars } from './builtins';
 import {
   getNamedType,
+  inputCoordinate,
   GraphQLNonNull,
   isInterfaceType,
   isObjectType,
@@ -19,8 +25,10 @@ import {
   type GraphQLNamedType,
   type GraphQLObjectType,
 } from './types';
-import { collectTypes, programmaticSchema } from './programmatic';
+import { collectTypes, programmaticSchema, refreshDefaults } from './programmatic';
 import { bindings, createViews } from './views';
+import { coerceScalarDefault, internalDefault, literalDefault, runtimeDefault } from './values';
+import { fromErrorRecord, GraphQLError } from '../error';
 
 /** Root types, directives and metadata for constructing a schema. */
 export interface GraphQLSchemaConfig {
@@ -37,7 +45,11 @@ export interface GraphQLSchemaConfig {
 }
 
 interface SchemaState {
+  assumeValid?: boolean;
   native?: Schema;
+  defaultsChecked?: boolean;
+  internalDefaults?: boolean;
+  scalarPrinters?: boolean;
   views?: ReturnType<typeof createViews>;
   types?: TypeMap;
   meta?: ReturnType<typeof metaFields>;
@@ -64,6 +76,7 @@ export class GraphQLSchema {
 
   constructor(private readonly config: GraphQLSchemaConfig) {
     this.extensions = config.extensions ?? Object.create(null);
+    this.#state.assumeValid = this.#state.defaultsChecked = config.assumeValid;
   }
 
   static {
@@ -200,21 +213,173 @@ export class GraphQLSchema {
   }
 
   /** @internal */
-  static native(schema: GraphQLSchema): Schema {
+  static native(schema: GraphQLSchema, errors?: GraphQLError[]): Schema {
     const current = schema.#state;
-    if (current.native) return current.native;
+    let projection;
+    if (current.native) {
+      const views = current.views;
+      const changes = views?.changes();
+      if (!views || !changes) return current.native;
+      current.defaultsChecked = schema.config.assumeValid;
+      const diagnostics = errors ?? [];
+      // @ref LLP 0011#variable-and-argument-adaptation
+      for (let retries = 0; ; retries++) {
+        const revision = views.revision();
+        const before = diagnostics.length;
+        projection = refreshDefaults(current.native, changes, diagnostics, current.assumeValid);
+        if (diagnostics.length > before) {
+          if (revision === views.revision()) {
+            if (!errors) throw diagnostics[before].cause ?? diagnostics[before];
+            return projection.native;
+          }
+          diagnostics.length = before;
+        }
+        if (views.applied(revision)) break;
+        if (retries >= changes.size) {
+          const error = new GraphQLError('Input defaults kept changing during schema projection.');
+          if (!errors) throw error;
+          errors.push(error);
+          return current.native;
+        }
+      }
 
-    const config = schema.config;
-    const roots = Object.fromEntries(
-      operations.flatMap(operation => {
-        const type = config[operation];
-        return type ? [[operation, type.name]] : [];
-      }),
-    );
-    current.native = programmaticSchema(schema, roots);
-    wrappers.set(current.native, schema);
-    return current.native;
+      wrappers.delete(current.native);
+    } else {
+      const roots = Object.fromEntries(
+        operations.flatMap(operation => {
+          const type = schema.config[operation];
+          return type ? [[operation, type.name]] : [];
+        }),
+      );
+      projection = programmaticSchema(schema, roots, errors, schema.config.assumeValid);
+      if (errors?.length) return projection.native;
+    }
+
+    const { native, internalDefaults } = projection;
+    current.native = native;
+    current.internalDefaults = internalDefaults;
+    current.scalarPrinters = projection.scalarPrinters;
+    wrappers.set(native, schema);
+    return native;
   }
+}
+
+// @ref LLP 0011#variable-and-argument-adaptation
+export function hasInternalDefaults(schema: GraphQLSchema) {
+  return state(schema).internalDefaults;
+}
+
+// @ref LLP 0011#variable-and-argument-adaptation
+export function checkedSchema(schema: GraphQLSchema, native: Schema, errors?: GraphQLError[]) {
+  const current = state(schema);
+  if (current.assumeValid || (!errors && current.defaultsChecked)) return native;
+
+  const views = current.views;
+  const diagnostics = errors ?? [];
+  let edited: Set<string> | undefined;
+  for (let retries = 0; ; retries++) {
+    const revision = views?.revision();
+    if (errors) {
+      for (const error of validateNativeSchema(native)) errors.push(fromErrorRecord(error));
+    }
+    checkScalarDefaults(schema, native, diagnostics);
+    if (!views || views.revision() === revision) {
+      if (!errors && diagnostics.length) throw diagnostics[0];
+      return native;
+    }
+    current.defaultsChecked = false;
+    diagnostics.length = 0;
+    edited ??= new Set();
+    for (const coordinate of views.changes()?.keys() ?? []) edited.add(coordinate);
+    if (retries >= edited.size) {
+      const error = new GraphQLError('Input defaults kept changing during schema validation.');
+      if (!errors) throw error;
+      errors.push(error);
+      return native;
+    }
+    native = GraphQLSchema.native(schema, errors);
+  }
+}
+
+function checkScalarDefaults(schema: GraphQLSchema, native: Schema, errors: GraphQLError[]) {
+  const current = state(schema);
+  if (current.defaultsChecked) return;
+
+  let custom = false;
+  for (const type of native.types.values()) {
+    if (type.kind === Kind.ScalarType && !specifiedScalars.has(type.name)) {
+      custom = true;
+      break;
+    }
+  }
+
+  if (!custom) {
+    current.defaultsChecked = true;
+    return;
+  }
+
+  const pending: [TypeRef, ConstValue][] = [];
+  function inputs(definitions: readonly InputValueDefinition[], owner: string, field?: string) {
+    for (const definition of definitions) {
+      if (definition.defaultValue === null) continue;
+      if (internalDefault(definition.defaultValue)) continue;
+      pending.push([definition.type, runtimeDefault(definition, definition.defaultValue)]);
+      while (pending.length) {
+        let [ref, literal] = pending.pop()!;
+        if (literal.kind === Kind.Null) continue;
+        while (ref.kind !== Kind.NamedType) {
+          if (ref.kind === Kind.ListType && literal.kind === Kind.List) break;
+          ref = ref.type;
+        }
+
+        if (ref.kind === Kind.ListType && literal.kind === Kind.List) {
+          for (let i = literal.items.length - 1; i >= 0; i--) {
+            pending.push([ref.type, literal.items[i]]);
+          }
+          continue;
+        }
+        if (ref.kind !== Kind.NamedType || specifiedScalars.has(ref.name)) continue;
+
+        const named = native.types.get(ref.name);
+        if (named?.kind === Kind.InputObjectType && literal.kind === Kind.Object) {
+          for (let i = literal.fields.length - 1; i >= 0; i--) {
+            const entry = literal.fields[i];
+            const field = named.fieldMap.get(entry.name);
+            if (field) pending.push([field.type, entry.value]);
+          }
+        } else if (named?.kind === Kind.ScalarType) {
+          const type = schema.getType(ref.name);
+          if (isScalarType(type)) {
+            try {
+              coerceScalarDefault(literalDefault(literal), type);
+            } catch (cause) {
+              const error = new GraphQLError(
+                'Invalid default value for "' +
+                  inputCoordinate(field ? owner + '.' + field : owner, definition.name) +
+                  '" of type "' +
+                  ref.name +
+                  '".',
+                { cause },
+              );
+              errors.push(error);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const directive of native.directives.values()) {
+    inputs(directive.arguments, '@' + directive.name);
+  }
+
+  for (const type of native.types.values()) {
+    if (type.kind === Kind.InputObjectType) inputs(type.fields, type.name);
+    else if (type.kind === Kind.ObjectType || type.kind === Kind.InterfaceType) {
+      for (const field of type.fields) inputs(field.arguments, type.name, field.name);
+    }
+  }
+
+  if (!errors.length) current.defaultsChecked = true;
 }
 
 function metaFields(schema: GraphQLSchema) {
@@ -253,10 +418,14 @@ export function toNativeSchema(schema: GraphQLSchema): Schema {
 // @ref LLP 0011#shapes-at-the-boundary-decided
 /** Returns a GraphQL.js view of a native schema. */
 export function wrapSchema(native: Schema): GraphQLSchema {
+  return wrapBuiltSchema(native);
+}
+
+export function wrapBuiltSchema(native: Schema, assumeValid?: boolean): GraphQLSchema {
   native = schemaForUse(native);
   let schema = wrappers.get(native);
   if (!schema) {
-    schema = new GraphQLSchema({});
+    schema = new GraphQLSchema({ assumeValid });
     const current = state(schema);
     current.native = native;
     current.views = createViews(native);
@@ -265,17 +434,26 @@ export function wrapSchema(native: Schema): GraphQLSchema {
   return schema;
 }
 
-export function wrapExtendedSchema(native: Schema, previous: GraphQLSchema): GraphQLSchema {
-  const schema = new GraphQLSchema({ extensions: previous.extensions });
+export function wrapExtendedSchema(
+  native: Schema,
+  previous: GraphQLSchema,
+  assumeValid = state(previous).assumeValid,
+): GraphQLSchema {
+  const schema = new GraphQLSchema({ extensions: previous.extensions, assumeValid });
   const current = state(schema);
-  current.native = native;
   const prior = state(previous);
+  if (prior.scalarPrinters) native = refreshDefaults(native, schema).native;
+  current.native = native;
+  current.scalarPrinters = prior.scalarPrinters;
+  current.internalDefaults = prior.internalDefaults;
   current.views = createViews(
     native,
     prior.views
       ? prior.views.bindings()
       : bindings(Object.values(previous.getTypeMap()), previous.getDirectives(), previous),
   );
+  // NOTE(@kitten): An extension can add an enum value or input field that a rejected default needs.
+  if (prior.assumeValid && prior.internalDefaults) current.views.retryRejected();
   wrappers.set(native, schema);
   return schema;
 }

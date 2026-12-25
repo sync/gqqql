@@ -55,6 +55,8 @@ try {
     completed.push(area);
   }
   if (!trusted) {
+    const { checkSubscriptionPropagation } = await import('./subscription-propagation.mjs');
+    console.log(`Subscription propagation: ${await checkSubscriptionPropagation()} cases passed.`);
     const syntax = runCoordinateParse(coordinate);
     console.log(`Coordinate syntax: ${syntax.passed}/${syntax.submitted} vectors passed.`);
     if (!syntax.ok) {

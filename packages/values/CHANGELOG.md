@@ -1,5 +1,13 @@
 # @gqqql/values
 
+## 0.1.1
+
+### Patch Changes
+
+- Coerce programmatic `default.value` as external input and apply both `default.value` and `default.literal` to omitted field and directive arguments, by [@kitten](https://github.com/kitten) (See [#23](https://github.com/kitten/gqqql/pull/23) and [`38e64ef`](https://github.com/kitten/gqqql/commit/38e64ef953ab6342731142992ee2bbffd279d815))
+- Updated dependencies
+  - @gqqql/schema@0.1.1
+
 ## 0.1.0
 
 ### Minor Changes
