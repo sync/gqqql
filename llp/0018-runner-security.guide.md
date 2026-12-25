@@ -223,13 +223,6 @@ Also bound live pending incremental deliveries on open runners with
 inline excess `@defer` branches and bounded-array `@stream` fields into their
 enclosing payload, and reject excess unbounded non-array `@stream` cursors
 with `OPERATION_LIMIT_EXCEEDED` instead of draining them inline (LLP 0010).
-Charge each retained deferred job once per fragment owner and each stream
-once. Include staged, queued, running and buffered work. A fragment that
-spans a list consumes one reservation per retained position even when it
-announces one ID. A job with multiple owners must fit in full or run inline.
-This bounds retained jobs, ownership links and public IDs independently of
-wire batching. Release reservations on publication or discard. Response
-bytes and lifetime delivery counts remain outside this ceiling.
 
 Under an incremental profile, bound every `@defer` and `@stream` label
 literal by the label ceiling in the public contract. Delivery repeats a

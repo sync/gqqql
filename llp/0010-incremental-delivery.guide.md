@@ -169,9 +169,9 @@ while keeping deadline-abandoned late reads observed once when discarded.
 
 Detached items receive the coerced arguments captured at the original field.
 Rotate an active stream to the back of the pending queue after publishing a
-non-terminal batch. Merge repeated response keys before dispatch and preserve
-independent deferred groups. Inline nested mutation work to preserve serial
-root completion.
+non-terminal batch. Inline overlapping groups at that position to preserve
+merged field semantics. Inline nested mutation work to preserve serial root
+completion.
 
 Fixed selection partitions may be reused across requests through
 bounded operation recipes (LLP 0009). Within one delivery, cache later-stage
@@ -184,16 +184,8 @@ Request variables and arguments belong to that delivery. Reuse coerced arguments
 only for the same field plan and binding. Keep positions, scheduled work
 and ID announcements local to each stage.
 
-At a zero pending cap, an untimed query with built-in defer arguments and
-no fragment bindings can collect the merged selection directly. Preserve
-directive coercion and merged stream suppression. On a built-in argument
-failure, return to staged collection to locate the error at its owning
-boundary. Stream admission stays active so an overflowing unbounded cursor
-is still closed. Custom hooks, fragment arguments and deadlines keep their
-normal staging and stop checks.
-
 A partition with no deferred groups returns the immediate result. Otherwise,
-index the immediate fields by response key. Probe each deferred
+collect the response keys of the immediate fields in a set. Probe each deferred
 group for response keys in selection order using operation bindings on unparameterized
 named spreads, resolving built-in fragment and `@defer` guards (using lexical variable
 lookup and preserving defaults on known variable omission) without throwing errors or
@@ -201,100 +193,10 @@ invoking custom-scalar coercion hooks before a stage starts. Skip a group only w
 it has neither response keys nor nested `@defer` or parameterized fragment work whose
 arguments fail, depend on custom hooks, or remain unresolved for live coercion inside
 its owning stage.
-
-Record the spread position during initial collection even for disjoint
-groups. Inline overflow at that position. Recompute the positions when
-recollecting overlapping groups. A named fragment may contribute the
-same child selection set through an immediate spread and an inherited
-defer. When omitting inherited selections from recollection, keep any
-set that is also immediate so its local defers remain visible. A probe
-that only revisits an already staged directive still participates in
-recollection. Preserve the first spread position for inline overflow
-without creating a second job for the same directive. Admission order can
-differ from recollected order for both local and inherited groups. Apply
-the recollected insertion order to all overflowing groups after admission.
-
-For unbound selections with built-in coercion, probe repeated spreads of
-the same scope once per collection, even if it only revisits staged
-directives. Index one representative per scope
-and keep all active owners together. Share the same owner array across
-immediate children at the same path distance. For M labelled spreads of
-one K-field fragment at a single depth, this takes O(M + K) planning
-entries. Distinct scopes, owner combinations and depths can require
-separate indexes and owner arrays. The pending limit bounds retained
-delivery work independently of operation planning.
-
-During the same probe, check each key against the immediate fields.
-An immediate leaf already has a destination. Keep its key for detecting
-overlap and propagating dependencies, but omit its nodes from the list
-of fields to split. Keep shared objects in that list so their unique
-descendants can be deferred. Recollect overlapping groups with the
-immediate fields in document order. The first occurrence determines
-resolver and response order, including when it is deferred.
-
-Only build a cross-group key index when there are multiple deferred
-groups. Record each key once per group and store its first owner directly.
-Allocate a list on the second distinct owner. The ordinary field collector
-merges duplicate keys within a group. If a group needs
-custom coercion, fragment arguments or a nested defer at this level that
-cannot be separated safely, keep its connected component inline. Follow
-collisions transitively, including late bridges. Leave unrelated groups
-eligible. Reuse coerced outcomes for the same directive and lexical scope.
-If a hook expires the deadline during recollection, collect the full scope
-again with the timeout latched. Restore earlier omitted fields and report
-each timeout once without calling hooks again. Resolver inspection treats
-non-builtin defer directives as potentially active without calling hooks.
-
-Resolve each immediate key once. Pass the sets of immediate child selections
-and each fragment's child selections through shared objects and lists to
-the concrete child type. Preserve all merged nodes for resolver inspection.
-Count an already staged directive reached again through an unbound named
-fragment once. A null or redundant target needs no job. Group the remaining
-keys at a position by their exact set of owners. A field needed by two
-fragments runs once in a shared job. Fields exclusive to each fragment
-can run and publish independently.
-
-Admit exclusive jobs in fragment order, then shared jobs. Within a shared
-job, preserve the original order of owners even when repeated spreads
-straddle another fragment. Inherited owners precede local defers.
-Reserve one slot
-per owner of each retained job before retaining the row. This conservative
-charge bounds both job and ID counts even if every job has several owners.
-For example, groups selecting `a b` and `b c` use one slot each for `a` and
-`c`, then two together for `b`. With three slots, execute `b` inline.
-Apply the same rule separately at each list item. No earlier reservation
-is displaced and no waiting parent occupies a running slot. Keep the
-positions of split fields and skipped spreads, including inherited sets,
-so overflow executes in merged order for each affected row. Within a batch,
-selections that overflow on every live row reuse the same row array to
-avoid copying the entire list for each selection.
-
-One directive at one announcement path in a publishing stage owns one
-public ID. Several jobs can contribute patches to that ID. Allocate the
-ID at announcement after filtering dead positions. Keep the scheduler's
-work keys private. Use the actual execution path for errors, pruning and
-timeouts. Include the suffix from the announcement path as `subPath`,
-including list indices. Omit an empty suffix. Publish shared data once
-under the first owner. A contained error travels with that patch.
-Report a failure crossing a published boundary to every affected owner.
-Hold completion until the last linked job publishes or is pruned. If an
-exclusive branch fails, keep siblings outside the invalidated path alive.
-Announce children on publication of their own parent data, even when
-other jobs for the same fragment remain pending.
-
-Keep a column batch intact when it has one deferred group with a fixed
-overflow selection at one insertion position. Admit live rows in order
-and materialize positions only as needed. Resolve the overflow suffix
-at the original spread. Preserve its source indices, share positions with
-the original batch and skip rows invalidated on either side. Retain the
-general path for split positions, dynamic selections and deadline checks.
-
-Within one announcing stage, reuse a single owner's links only when the
-directive and full announcement path match. Keep the general path index for
-interleaved owners. Write the public ID on each patch when creating it.
-Use private work IDs to account for completions, including on pruning and
-expiry.
-
+On the first overlap, collect the full selection inline at that position, reusing
+already-coerced non-builtin `@defer` outcomes for the same directive and lexical scope
+so custom scalar hooks run at most once. During resolver selection inspection, treat
+non-builtin `@defer` directives as potentially active without running scalar hooks.
 When `maxPending` overflows a subset of rows in a batch, isolate inline collection
 errors to the overflowing rows without nulling rows that already own pending stages.
 Later stages reuse that partition within the delivery.
@@ -418,12 +320,6 @@ remain separate states even when the wrapper always has a close method.
 - `pnpm --filter ./verification run models` checks the mixed-delivery model and isolated
   mutants for nested and multiple deferred fragments and streams under
   nulled parents. See the [model bounds](../packages/execution/tla/README.md).
-- [IncrementalFanout](../packages/execution/tla/IncrementalFanout.tla)
-  checks shared jobs, multi-position ownership, reservation release,
-  failure propagation and progress through partial publication.
-- [IncrementalOverlap](../packages/execution/tla/IncrementalOverlap.tla)
-  checks partitioning, timeout paths, split overflow order, relative placement
-  and retained work across independent settlement, publication and discard.
 - `pnpm --filter ./verification run models Incremental` checks the
   pinned graphql-tla defer and stream properties directly, plus the
   [incremental lifecycle model](../packages/execution/tla/IncrementalLifecycle.tla)

@@ -206,8 +206,8 @@ export const deliveryProtocolMutants = [
     id: 'delivery-move-deferred-error-to-completion',
     suite: 'incremental.test.ts',
     file: 'packages/execution/src/incremental.ts',
-    find: '      patch = work.patch(data, errors);\n      completed = [{ id }];',
-    replace: '      patch = work.patch(data);\n      completed = [errors ? { id, errors } : { id }];',
+    find: '      patch = errors ? { id, data, errors } : { id, data };\n      completed = [{ id }];',
+    replace: '      patch = { id, data };\n      completed = [errors ? { id, errors } : { id }];',
   },
   {
     id: 'delivery-offset-stream-index',

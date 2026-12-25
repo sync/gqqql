@@ -278,18 +278,7 @@ it('resolves overlapping groups once and honors include, skip and if', async () 
       }
     `),
   });
-  expect(await payloads(result)).toEqual([
-    {
-      data: { viewer: { name: 'Ada' }, loose: [1, 2] },
-      pending: [{ id: '0', path: [] }],
-      hasNext: true,
-    },
-    {
-      incremental: [{ id: '0', subPath: ['viewer'], data: { bio: 'A' } }],
-      completed: [{ id: '0' }],
-      hasNext: false,
-    },
-  ]);
+  expect(result).toEqual({ data: { viewer: { bio: 'A', name: 'Ada' }, loose: [1, 2] } });
   expect(resolve).toHaveBeenCalledTimes(1);
   expect(
     execute({
@@ -325,26 +314,16 @@ it('reuses static overlaps and keeps variable-dependent partitions per request',
       document,
       root: { viewer: { name, bio: 'Bio' } },
     });
-    expect(await payloads(result)).toEqual([
-      { data: { viewer: { name } }, pending: [{ id: '0', path: ['viewer'] }], hasNext: true },
-      {
-        incremental: [{ id: '0', data: { bio: 'Bio' } }],
-        completed: [{ id: '0' }],
-        hasNext: false,
-      },
-    ]);
+    expect(JSON.stringify(result)).toBe(JSON.stringify({ data: { viewer: { name, bio: 'Bio' } } }));
   }
 
   const dynamic = parse(`query($merge: Boolean!) {
     viewer { name ... @defer { name @include(if: $merge) bio } }
   }`);
   const request = { schema, document: dynamic, root: { viewer: { name: 'Ada', bio: 'Bio' } } };
-  expect(
-    await payloads(await executeIncrementally({ ...request, variables: { merge: true } })),
-  ).toEqual([
-    { data: { viewer: { name: 'Ada' } }, pending: [{ id: '0', path: ['viewer'] }], hasNext: true },
-    { incremental: [{ id: '0', data: { bio: 'Bio' } }], completed: [{ id: '0' }], hasNext: false },
-  ]);
+  expect(await executeIncrementally({ ...request, variables: { merge: true } })).toEqual({
+    data: { viewer: { name: 'Ada', bio: 'Bio' } },
+  });
   const staged = await payloads(
     await executeIncrementally({ ...request, variables: { merge: false } }),
   );

@@ -5,7 +5,6 @@
   "scripts": {
     "bench": "vitest bench --run --root ..",
     "direct": "node scoreboard-direct.mjs",
-    "defer-planning": "node defer-planning.mjs",
     "core-loaders": "node --expose-gc loader-core.mjs",
     "parity": "node scoreboard-gate.mjs",
     "compat": "node compat/run.mjs",

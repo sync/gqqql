@@ -179,10 +179,7 @@ Use the kit's pinned checker or a compatible TLC build with full state
 output. The [isolated checker](../verification/mutant-checker.mjs) gives
 each failing run and replay five minutes. A timeout is inconclusive and
 fails the gate. Replay supports the local `Init` and `Next` specifications
-with optional weak fairness on `Next` or `Advance` and state values printable
-as TLA+ expressions. Preserve the original fair action on replay. In the
-fanout model `Advance` excludes cancellation so that a blocked scheduler
-cannot rely on cancellation for progress.
+with optional weak fairness and state values printable as TLA+ expressions.
 Review other specifications, output formats and checker versions before
 using them. Java TLC can check the breadth bridge. Keep the kit checker
 for the installed TypeSystem syntax.
@@ -271,20 +268,6 @@ The [probe inventory](../verification/model-witness-cases.mjs) names the
 module filename, scenario, configured property kind and name. Each probe
 selects a particular trigger. Coverage is limited to these cases.
 
-- [Incremental fanout](../packages/execution/tla/IncrementalFanout.tla)
-  witnesses four reservations behind three jobs and two IDs, one remaining
-  list position after publication, shared failure and fair completion of
-  all three jobs. Check two buffered list rows, cancellation with a hidden
-  child, and the transfer from a published parent to a queued child.
-- [Incremental overlap](../packages/execution/tla/IncrementalOverlap.tla)
-  witnesses a transitive bridge leaving a disjoint sibling pending and a
-  shared child delivering a relative path. Check separate owners after a
-  repeated named spread, its overflow order at a cap of one, interrupted
-  recollection, mixed admission across two rows and a publication that
-  retains one sibling.
-  Inspect discard with one buffered job and one running job.
-  Check a fair completion from a full queue through
-  demand, settlement, publication and terminal stuttering.
 - [HTTP batching](../packages/runtime/tla/HttpBatch.tla) chooses its limit
   in `Init`. Witness `Bounded` at saturation for each of 1, 2 and 3 active
   members. Reaching two or three requires the host turn. Larger limits

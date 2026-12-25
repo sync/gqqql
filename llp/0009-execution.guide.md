@@ -163,20 +163,7 @@ abstract-type resolution, deadlines, cancellation and response state.
 For incremental documents, recipes may additionally retain fixed
 incremental field partitions and deferred scopes (when neither inclusion
 nor any `@defer` argument literal depends on variables) within the same per-document
-byte budget. Keep each owner's child selection sets, relative path depth
-including list wrappers, and overflow positions on prepared links. Charge
-these structures to the recipe budget. Compute actual paths, fragment IDs,
-remaining job counts and admission decisions separately on each delivery. Exclude these scopes from lookup by selection sets
-alone. Resolver inspection still sees all selected fields and cannot cache
-that combined view as an immediate partition (LLP 0010).
-Within one admitted incremental operation, prepare the merged form for
-untimed zero-cap delivery separately from the staged form. Bind only the
-matching form. Build the other form on first use under the same document
-budget, charge a failed attempt once and keep the first form on a miss.
-Never reuse merged fields as a staged partition. A trusted registration
-can still start with the staged form.
-
-Collect scopes that cross a parameterized spread per request,
+byte budget. Collect scopes that cross a parameterized spread per request,
 including omitted arguments with defaults. Keep fixed parents and bind
 locals anew. For ordinary queries without fragment bindings, a flat root
 of distinct field keys with at least one unconditional field can retain

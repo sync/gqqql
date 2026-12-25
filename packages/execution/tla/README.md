@@ -29,8 +29,6 @@ property has to catch the fault and the other properties have to pass.
 | [SubscriptionOverlap](#subscription-events) | Can a later event finish first? |
 | [Incremental](#incremental-delivery) | Which patches can follow a failed parent? |
 | [IncrementalLifecycle](#incremental-lifecycle-and-batch-boundaries) | How do concurrent invalidation, pruned stream reads, lookahead errors, flush windows, timeouts and `maxFieldErrors` interact? |
-| [IncrementalFanout](#incremental-delivery) | How do jobs and fragment IDs share the pending budget? |
-| [IncrementalOverlap](#incremental-delivery) | Which repeated keys can still yield a deferred patch? |
 | [IncrementalPublish](#incremental-lifecycle-and-batch-boundaries) | How do nested `@defer`/`@stream` coalescing, `maxPendingIncremental` dynamic inlining, parent null-bubbling pruning and delivery deadline folding interact? |
 | [StreamBatch](#incremental-lifecycle-and-batch-boundaries) | When a non-null batched stream item fails, which prefix survives and which suffix cancels? |
 | [FieldPolicyGrouping](#cost-grouping) | Does grouped field-policy cost evaluation match naive per-type traversal across derived groups, narrowed return types and the derived-group cap? |
@@ -175,67 +173,6 @@ The model excludes source errors, natural termination and backpressure
 beyond two events. [Cancel](#cancellation) covers iterator cleanup.
 
 ## Incremental delivery
-
-[IncrementalFanout](IncrementalFanout.tla) follows
-[planning](../src/plan.ts), [admission](../src/engine.ts) and
-[publication](../src/incremental.ts) with caps 0 through 4. Two list
-positions share one fragment, or two fragments each own an exclusive field
-and share one required field. Each job costs one slot per owner. Count
-staged, queued, running and buffered jobs separately from IDs. A failed
-list row must leave the other row live. Shared failure invalidates both
-owners. The [driver](../../../verification/bounds/incremental-fanout-schedules.mjs)
-settles individual resolvers or both list rows and checks completions
-and patches. In the nested case one running slot suffices. Admit a child
-while the parent runs, keep its ID hidden until publication and release
-the parent before the child runs. Check reservation increments and releases
-against the cost of all live jobs. Cancel queued or running jobs, including
-a parent with a staged child. Only the model can discard before announcement,
-during synchronous staging or between settlement and immediate publication.
-Weak fairness of `Advance` assumes continued demand and eventual settlement
-without requiring cancellation. Neighboring models cover stream stages and
-timers.
-
-The [execution tests](../src/__tests__/incremental.fanout.test.ts) repeat
-a title selection over 2,048 rows, both flat and in a 32 × 64 grid. The
-first five measurements after the cap are live peaks. The last two count
-all patches and subsequent payloads over the operation.
-
-| Cap | Reservations | IDs | Queued rows | Async running | Buffered patches | Patches | Payloads |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 1 | 1 | 1 | 1 | 0 | 0 | 1 | 1 |
-| 2 | 2 | 1 | 2 | 0 | 2 | 2 | 1 |
-| 256 | 256 | 1 | 256 | 0 | 256 | 256 | 1 |
-| Infinity | unmetered | 1 | 2,048 | 0 | 2,048 | 2,048 | 2 |
-
-Each queued row retains one job through publication. A single synchronous
-job publishes directly. With unlimited admission, pausing after the first
-payload leaves 1,024 buffered jobs under the same ID. In a separate blocked
-case, cancellation releases 191 queued jobs, 64 running jobs and one buffered
-result under a cap of 256.
-
-[IncrementalOverlap](IncrementalOverlap.tla) checks a repeated scalar, a
-shared child, a shared list and a transitive bridge with an unsupported nested defer and a disjoint sibling.
-A repeated named fragment reaches the same inner directive under both
-selections. Count its keys only under the original inner owner. The first
-spread precedes `a` and the second follows it. When the outer job fills
-the queue, the inner field `d` runs inline before `a` despite the first
-spread contributing no independent job.
-
-A two-row case admits the first row before the second at caps 0, 1 and 2.
-The order projection includes a trailing immediate field to expose appended
-overflow. The expiry case interrupts recollection between independent groups.
-Its provisional selections have no reservations. The full timeout pass must
-restore the earlier group and avoid duplicating the later one.
-
-Demand starts up to two jobs. Each can settle separately. Publishing drains
-the buffered jobs and retains every running sibling. Weak fairness of
-`Advance` assumes continued pulls and eventual resolution. Keep `Discard`
-outside that obligation so cancellation cannot hide a stalled full queue.
-The [runtime driver](../../../verification/bounds/incremental-overlap-schedules.mjs)
-gates individual resolvers, checks relative paths and cancels queued, running
-or partially buffered work. A fully settled batch publishes immediately in
-the driver. Only the model can discard it at that point.
 
 [IncrementalSchedule](IncrementalSchedule.tla) models batched, coalesced,
 concurrent, and dynamically inlined staged execution. Initial delivery waits

@@ -31,7 +31,6 @@ import {
   FragmentArgumentError,
   rootFieldSchedule,
   type CollectionStop,
-  type DeferredSelection,
   type FieldPlan,
   type OperationPlan,
   type SelectionScope,
@@ -183,7 +182,6 @@ interface ColumnBatch {
   readonly indices: readonly number[] | undefined;
   readonly sources: readonly unknown[];
   readonly datas: readonly Data[];
-  positionOffset: number;
   positions: (Position | undefined)[] | undefined;
 }
 
@@ -207,7 +205,6 @@ function createColumnBatch(
     indices,
     sources,
     datas,
-    positionOffset: 0,
     positions: undefined,
   };
 }
@@ -215,7 +212,7 @@ function createColumnBatch(
 const emptyTargets: Target[] = [];
 
 function batchPosition(batch: ColumnBatch, i: number): Position {
-  const existing = batch.positions?.[batch.positionOffset + i];
+  const existing = batch.positions?.[i];
   if (existing) return existing;
 
   const parent = batch.parent;
@@ -227,42 +224,17 @@ function batchPosition(batch: ColumnBatch, i: number): Position {
       ? (batch.targets as readonly Data[])[slot]
       : (batch.targets as unknown[]);
   const pos = createPosition(parentPos, key, batch.required, target, key);
-  (batch.positions ??= new Array<Position | undefined>(batch.datas.length))[
-    batch.positionOffset + i
-  ] = pos;
+  (batch.positions ??= new Array<Position | undefined>(batch.datas.length))[i] = pos;
   return pos;
 }
 
 function isBatchAlive(batch: ColumnBatch, i: number): boolean {
-  const pos = batch.positions?.[batch.positionOffset + i];
+  const pos = batch.positions?.[i];
   if (pos) return isAlive(pos);
   const parent = batch.parent;
   return 'sources' in parent
     ? isBatchAlive(parent, batch.indices ? batch.indices[i] : i)
     : isAlive(parent);
-}
-
-// @ref LLP 0010#execution-and-validation-decisions
-function batchSuffix(batch: ColumnBatch, start: number): ColumnBatch {
-  if (!start) return batch;
-
-  const indices = new Array<number>(batch.datas.length - start);
-  for (let i = start; i < batch.datas.length; i++) {
-    indices[i - start] = batch.indices ? batch.indices[i] : i;
-  }
-
-  const suffix = createColumnBatch(
-    batch.parent,
-    batch.key,
-    batch.required,
-    batch.targets,
-    batch.sources.slice(start),
-    batch.datas.slice(start),
-    indices,
-  );
-  suffix.positions = batch.positions ??= new Array(batch.datas.length);
-  suffix.positionOffset = batch.positionOffset + start;
-  return suffix;
 }
 
 function materializeBatch(batch: ColumnBatch): Target[] {
@@ -2271,170 +2243,6 @@ export class Engine<Context> {
     return false;
   }
 
-  // @ref LLP 0010#execution-and-validation-decisions
-  private resolveDeferredBatch(
-    batch: ColumnBatch,
-    type: ObjectType,
-    fields: readonly FieldPlan[],
-    selection: DeferredSelection,
-    overflowFields: readonly FieldPlan[],
-  ): void {
-    const delivery = this.delivery!;
-    let i = 0;
-    for (; i < batch.datas.length; i++) {
-      if (!isBatchAlive(batch, i)) continue;
-      if (delivery.boundedPending && !delivery.reservePending(selection.owners?.length)) break;
-      const position = batchPosition(batch, i);
-      delivery.defer(
-        selection,
-        type,
-        batch.sources[i],
-        position,
-        this.responsePath(position),
-        this.boundaryPath(position),
-        this.stage!,
-      );
-    }
-
-    const before =
-      i === batch.datas.length ? fields.length : (selection.insertion?.before ?? fields.length);
-    for (let k = 0; k < before; k++) this.resolveBatchField(fields[k], batch);
-    if (i < batch.datas.length) {
-      const overflow = batchSuffix(batch, i);
-      for (const field of overflowFields) {
-        if (this.rootPosition.dead || this.cancellation?.aborted || this.stage?.boundaryFailed) {
-          return;
-        }
-        this.resolveBatchField(field, overflow);
-      }
-    }
-    for (let k = before; k < fields.length; k++) this.resolveBatchField(fields[k], batch);
-  }
-
-  private resolveBoundedRecord(
-    work: Work,
-    records: Target[],
-    fields: readonly FieldPlan[],
-    deferred: readonly DeferredSelection[],
-    stopped: (pollClock?: boolean) => CollectionStop,
-  ): void {
-    const delivery = this.delivery!;
-    let splits: Map<number, { field: FieldPlan; records: Target[] } | undefined> | undefined;
-    let inlined:
-      | { readonly selection: (typeof deferred)[number]; readonly records: Target[] }[]
-      | undefined;
-    // @ref LLP 0010#execution-and-validation-decisions
-    let allOverflow: Target[] | undefined;
-    for (const selection of deferred) {
-      let admitted = false;
-      let overflow: Target[] | undefined;
-      for (const record of records) {
-        if (!isAlive(record.position)) continue;
-        if (!delivery.reservePending(selection.owners?.length)) {
-          if (!admitted) {
-            overflow = allOverflow ??= records.filter(row => isAlive(row.position));
-            break;
-          }
-          (overflow ??= []).push(record);
-          continue;
-        }
-        admitted = true;
-        delivery.defer(
-          selection,
-          work.type,
-          record.source,
-          record.position,
-          this.responsePath(record.position),
-          this.boundaryPath(record.position),
-          this.stage!,
-        );
-      }
-
-      if (selection.positions) {
-        // @ref LLP 0010#execution-and-validation-decisions
-        const split =
-          overflow && delivery.collect(selection.scope, work.type, false, stopped).fields;
-        splits ??= new Map();
-        for (let i = 0; i < selection.positions.length; i++) {
-          splits.set(
-            selection.positions[i],
-            overflow && split ? { field: split[i], records: overflow } : undefined,
-          );
-        }
-      } else if (overflow) (inlined ??= []).push({ selection, records: overflow });
-    }
-
-    if (!inlined && !splits) {
-      for (const field of fields) this.resolveField(field, records);
-      return;
-    }
-
-    let immediate = 0;
-    let next = 0;
-    const length = fields.length + (splits?.size ?? 0);
-    const resolveThrough = (end: number) => {
-      while (next < end) {
-        const index = next++;
-        const split = splits?.get(index);
-        if (split) this.resolveField(split.field, split.records);
-        else if (!splits?.has(index)) this.resolveField(fields[immediate++], records);
-      }
-    };
-    if (inlined) {
-      if (inlined.length > 1) {
-        inlined.sort(
-          (a, b) =>
-            (a.selection.insertion?.order ?? Infinity) - (b.selection.insertion?.order ?? Infinity),
-        );
-      }
-      for (const { selection, records: overflow } of inlined) {
-        resolveThrough(selection.insertion?.before ?? length);
-        if (this.rootPosition.dead || this.cancellation?.aborted || this.stage?.boundaryFailed) {
-          return;
-        }
-        if (!overflow.some(record => isAlive(record.position))) continue;
-
-        let overflowFields: readonly FieldPlan[];
-        try {
-          overflowFields = collectFields(
-            this.plan,
-            selection.scope,
-            work.type,
-            this.variables,
-            false,
-            undefined,
-            true,
-            undefined,
-            false,
-            false,
-            undefined,
-            stopped,
-          );
-        } catch (error) {
-          if (!(error instanceof FragmentArgumentError)) throw error;
-          for (const record of overflow) {
-            this.failCollection(
-              record.position,
-              error,
-              selection.scope.coordinate ?? work.scope.coordinate,
-            );
-          }
-          continue;
-        }
-        if (this.rootPosition.dead || this.cancellation?.aborted || this.stage?.boundaryFailed) {
-          return;
-        }
-        for (const field of overflowFields) {
-          if (this.rootPosition.dead || this.cancellation?.aborted || this.stage?.boundaryFailed) {
-            return;
-          }
-          this.resolveField(field, overflow);
-        }
-      }
-    }
-    resolveThrough(length);
-  }
-
   private resolveRecord(work: Work): void {
     if (
       (this.errors !== undefined || this.deadlineMisses !== undefined) &&
@@ -2463,22 +2271,95 @@ export class Engine<Context> {
         for (const field of fields) this.resolveBatchField(field, batch);
         return;
       }
-      if (work.batch && deferred.length === 1 && !this.deadline && !this.stage?.boundaryFailed) {
-        const selection = deferred[0];
-        if (!selection.positions && selection.scope instanceof RecipeScope) {
-          const overflow = selection.scope.fields(work.type);
-          if (overflow) {
-            return this.resolveDeferredBatch(work.batch, work.type, fields, selection, overflow);
-          }
-        }
-      }
       const records = flushWorkBatch(work);
       if (this.stage?.boundaryFailed) {
         for (const field of fields) this.resolveField(field, records);
         return;
       }
-      if (this.delivery.boundedPending && deferred.length) {
-        return this.resolveBoundedRecord(work, records, fields, deferred, stopped);
+      if (this.delivery.boundedPending) {
+        let inlined:
+          | { readonly selection: (typeof deferred)[number]; readonly records: Target[] }[]
+          | undefined;
+        for (const selection of deferred) {
+          let overflow: Target[] | undefined;
+          for (const record of records) {
+            if (!isAlive(record.position)) continue;
+            if (!this.delivery.reservePending()) {
+              (overflow ??= []).push(record);
+              continue;
+            }
+            this.delivery.defer(
+              selection,
+              work.type,
+              record.source,
+              record.position,
+              this.responsePath(record.position),
+              this.boundaryPath(record.position),
+              this.stage!,
+            );
+          }
+          if (overflow) (inlined ??= []).push({ selection, records: overflow });
+        }
+
+        for (const field of fields) this.resolveField(field, records);
+        if (inlined) {
+          for (const { selection, records: overflow } of inlined) {
+            if (
+              this.rootPosition.dead ||
+              this.cancellation?.aborted ||
+              this.stage?.boundaryFailed
+            ) {
+              return;
+            }
+            if (!overflow.some(record => isAlive(record.position))) continue;
+
+            let overflowFields: readonly FieldPlan[];
+            try {
+              overflowFields = collectFields(
+                this.plan,
+                selection.scope,
+                work.type,
+                this.variables,
+                false,
+                undefined,
+                true,
+                undefined,
+                false,
+                false,
+                undefined,
+                stopped,
+              );
+            } catch (error) {
+              if (!(error instanceof FragmentArgumentError)) throw error;
+              for (const record of overflow) {
+                this.failCollection(
+                  record.position,
+                  error,
+                  selection.scope.coordinate ?? work.scope.coordinate,
+                );
+              }
+              continue;
+            }
+            if (
+              this.rootPosition.dead ||
+              this.cancellation?.aborted ||
+              this.stage?.boundaryFailed
+            ) {
+              return;
+            }
+            for (const field of overflowFields) {
+              if (
+                this.rootPosition.dead ||
+                this.cancellation?.aborted ||
+                this.stage?.boundaryFailed
+              ) {
+                return;
+              }
+              this.resolveField(field, overflow);
+            }
+          }
+        }
+        return;
       }
       for (const selection of deferred) {
         for (const record of records) {

@@ -1,4 +1,3 @@
-import { createGraphQL } from '../index';
 import { createRequest, makeOperation } from '@urql/core';
 import { makeFetchSource } from '@urql/core/internal';
 import { expect, test } from 'vitest';
@@ -434,52 +433,5 @@ test.each(transports)(
       { data: { numbers: [1] }, hasNext: true },
       { data: { 0: 2, 1: 3, numbers: [1] }, hasNext: false },
     ]);
-  },
-);
-
-test.each(transports)(
-  'urql places shared-object patches from execution over $contentType',
-  async ({ contentType, encode }) => {
-    const api = createGraphQL({ features: { incrementalDelivery: true } });
-    for (const source of [
-      '{ books { author { name } ... @defer(label:"Bio") { author { name bio } } } }',
-      '{ books { author { name } } ... @defer(label:"Bio") { books { author { bio } } } }',
-    ]) {
-      const root = {
-        books: [
-          { author: { name: 'Ada', bio: 'First' } },
-          { author: { name: 'Sam', bio: 'Second' } },
-        ],
-      };
-      const result = await api.executeIncrementally({
-        schema: api.schemaFromSDL(
-          'type Query{books:[Book]} type Book{author:Author} type Author{name:String bio:String}',
-        ),
-        document: api.parse(source),
-        root,
-      });
-      if (!('next' in result)) throw new Error('Expected incremental delivery');
-      const url = 'https://example.test/graphql';
-      const operation = makeOperation('query', createRequest(source, {}), {
-        url,
-        requestPolicy: 'network-only',
-        fetch: async () =>
-          new Response(bodyFrom(encode(result)), { headers: { 'Content-Type': contentType } }),
-      });
-      const frames = [];
-      for await (const { data, error, hasNext } of toAsyncIterable(
-        makeFetchSource(operation, url, {}),
-      )) {
-        expect(error).toBeUndefined();
-        frames.push({ data, hasNext });
-      }
-      expect(frames).toEqual([
-        {
-          data: { books: [{ author: { name: 'Ada' } }, { author: { name: 'Sam' } }] },
-          hasNext: true,
-        },
-        { data: root, hasNext: false },
-      ]);
-    }
   },
 );

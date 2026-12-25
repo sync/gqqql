@@ -115,10 +115,6 @@ export interface ScopeIndex {
 
 /** Selection sets grouped for evaluation against concrete object types. */
 export interface SelectionScope {
-  readonly inherited?: {
-    readonly immediate: readonly SelectionSet[];
-    readonly groups: readonly { owners: readonly DeferOwner[]; sets: readonly SelectionSet[] }[];
-  };
   readonly sets: readonly SelectionSet[];
   readonly coordinate?: string;
   readonly concrete: WeakMap<ObjectType, WeakMap<SelectionSet, readonly CompiledSelection[]>>;
@@ -521,21 +517,9 @@ function coerceDefer(
   return outcome;
 }
 
-export interface DeferOwner {
-  readonly order: number;
-  readonly directive: Directive;
-  readonly label: string | undefined;
-  readonly depth: number;
-}
-
 export interface DeferredSelection {
   readonly scope: SelectionScope;
   readonly label: string | undefined;
-  readonly owners?: readonly DeferOwner[];
-  readonly directive?: Directive;
-  readonly entry?: number;
-  readonly positions?: readonly number[];
-  readonly insertion?: { readonly before: number; readonly order: number };
 }
 
 export interface IncrementalSelection {
@@ -564,23 +548,6 @@ class DirectSchedule extends WeakMap<SelectionSet, readonly CompiledSelection[]>
   }
 }
 
-interface Omissions {
-  readonly nodes: ReadonlyMap<number, ReadonlyMap<Directive | SelectionSet, DeferredSelection>>;
-  readonly insertions: Map<DeferredSelection, NonNullable<DeferredSelection['insertion']>>;
-}
-
-function omit(
-  { nodes, insertions }: Omissions,
-  node: Directive | SelectionSet,
-  entry: number,
-  before: number,
-): boolean {
-  const group = nodes.get(entry)?.get(node);
-  if (!group) return false;
-  if (!insertions.has(group)) insertions.set(group, { before, order: insertions.size });
-  return true;
-}
-
 export function collectFields(
   operation: OperationPlan,
   scope: SelectionScope,
@@ -594,9 +561,8 @@ export function collectFields(
   ignoreDefer = false,
   deferCache?: DeferOutcomeCache,
   stopped?: (pollClock?: boolean) => CollectionStop,
-  omissions?: Omissions,
 ): readonly FieldPlan[] {
-  let immediate = inspection?.fields.partition && !scope.inherited ? scope : undefined;
+  let immediate = inspection?.fields.partition ? scope : undefined;
   inspection?.charge(scope.sets.length);
   if (scope instanceof RecipeScope) {
     if (!incremental && !requireKnownFields) {
@@ -635,8 +601,6 @@ export function collectFields(
   const shapes = fieldShapes(operation.schema, type);
   for (let entry = 0; entry < scope.sets.length; entry++) {
     let set = scope.sets[entry];
-    if (omissions && omit(omissions, set, bindings ? entry : 0, fields.length)) continue;
-
     let currentVariables = entries?.[entry].variables ?? variables;
     let nodes = set.selections;
     inspection?.charge(nodes.length);
@@ -747,10 +711,6 @@ export function collectFields(
       if (active) immediate = undefined;
       if (node.kind === Kind.FragmentSpread && visited?.has(node.name)) continue;
 
-      if (active && omissions && omit(omissions, defer!, bindings ? entry : 0, fields.length)) {
-        continue;
-      }
-
       const staged = deferred && active;
       if (staged && visitedDefers?.has(defer!)) continue;
 
@@ -815,9 +775,6 @@ export function collectFields(
               )
             : scopeFor(operation.scopes, [target.selectionSet]),
           label: coerced!.label,
-          directive: defer,
-          insertion: { before: fields.length, order: deferred.length },
-          entry: bindings ? entry : 0,
         });
       } else {
         if (node.kind === Kind.FragmentSpread) (visited ??= new Set()).add(node.name);
@@ -1092,27 +1049,15 @@ function probeDeferredGroup(
   scope: SelectionScope,
   type: ObjectType,
   variables: ValueMap,
-  allowSplit: boolean,
-  immediate: ReadonlyMap<string, FieldPlan>,
-  trackOwners: boolean,
-  stagedDirectives?: ReadonlySet<Directive>,
-): {
-  readonly needsMerge: boolean;
-  readonly keys: ReadonlySet<string> | undefined;
-  readonly hasFields: boolean;
-  readonly hasLiveWork: boolean;
-  readonly candidates: readonly Field[] | undefined;
-} {
+): { readonly keys: readonly string[]; readonly hasLiveWork: boolean } {
   const bindings = operation.bindings;
   const entries = bindings ? entriesFor(bindings, scope) : undefined;
   const activeSchema = operation.directiveSchema ?? operation.schema;
   const deferDefinition = operation.delivery ? activeSchema.directives.get('defer') : undefined;
   const deferBuiltin =
     deferDefinition !== undefined && builtinArguments(activeSchema, deferDefinition.arguments);
-  const keys = trackOwners ? new Set<string>() : undefined;
-  let hasFields = false;
-  let needsMerge = false;
-  let candidates: Field[] | undefined = allowSplit ? [] : undefined;
+  const keys: string[] = [];
+  const seenKeys = new Set<string>();
   let hasLiveWork = false;
   let visited: Set<string> | undefined;
   let pending:
@@ -1159,13 +1104,11 @@ function probeDeferredGroup(
       if (node.kind === Kind.Field) {
         if (!getField(operation.schema, type, node.name)) continue;
 
-        // @ref LLP 0010#execution-and-validation-decisions
         const key = node.alias ?? node.name;
-        hasFields = true;
-        keys?.add(key);
-        const base = immediate.get(key);
-        if (base) needsMerge = true;
-        if (!base || base.children) candidates?.push(node);
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          keys.push(key);
+        }
         continue;
       }
 
@@ -1181,11 +1124,6 @@ function probeDeferredGroup(
           ? node.directives.find(directive => directive.name === 'defer')
           : undefined;
       if (defer) {
-        if (stagedDirectives?.has(defer)) {
-          needsMerge = true;
-          continue;
-        }
-        candidates = undefined;
         if (
           hasDefiniteArgumentFailure(
             activeSchema,
@@ -1285,159 +1223,7 @@ function probeDeferredGroup(
     }
   }
 
-  return { keys, hasFields, hasLiveWork, candidates, needsMerge };
-}
-
-// @ref LLP 0010#execution-and-validation-decisions
-function ownership(group: DeferredSelection): readonly DeferOwner[] {
-  return (
-    group.owners ?? [
-      { directive: group.directive!, label: group.label, depth: 0, order: group.insertion!.order },
-    ]
-  );
-}
-
-function compareOwners(a: DeferOwner, b: DeferOwner): number {
-  return b.depth - a.depth || a.order - b.order;
-}
-
-interface SplitGroup {
-  readonly owners: DeferOwner[];
-  readonly nodes: Field[];
-  readonly positions: number[];
-}
-
-function partitionOverlap(
-  operation: OperationPlan,
-  type: ObjectType,
-  merged: readonly FieldPlan[],
-  immediate: ReadonlyMap<string, FieldPlan>,
-  remaining: readonly DeferredSelection[],
-  overlaps: ReadonlyMap<DeferredSelection, readonly Field[] | undefined>,
-  insertions: Omissions['insertions'],
-  shared: ReadonlyMap<DeferredSelection, readonly DeferOwner[]>,
-): IncrementalSelection {
-  const membersOf = (group: DeferredSelection) => shared.get(group) ?? ownership(group);
-  const contributors = new Map<string, Map<DeferredSelection, Field[]>>();
-  const indices = new Map<DeferredSelection, number>();
-  for (const group of remaining) {
-    const candidates = overlaps.get(group);
-    if (!candidates?.length) continue;
-
-    indices.set(group, indices.size);
-    for (const node of candidates) {
-      const key = node.alias ?? node.name;
-      let groups = contributors.get(key);
-      if (!groups) contributors.set(key, (groups = new Map()));
-      let nodes = groups.get(group);
-      if (!nodes) groups.set(group, (nodes = []));
-      nodes.push(node);
-    }
-  }
-
-  const descendants = new Map<DeferredSelection, Map<number, readonly DeferOwner[]>>();
-  const inline: FieldPlan[] = [];
-  const splits = new Map<string, SplitGroup>();
-  const exclusive = new Map<DeferredSelection, SplitGroup>();
-  for (let i = 0; i < merged.length; i++) {
-    const field = merged[i];
-    const groups = contributors.get(field.responseKey);
-    const base = immediate.get(field.responseKey);
-    if (!groups) inline.push(field);
-    else if (!base) {
-      const members = [...groups.keys()];
-      const index = members.map(group => indices.get(group)).join(',');
-      let split = splits.get(index);
-      if (!split) {
-        const owners = members.flatMap(membersOf);
-        if (members.length > 1) owners.sort(compareOwners);
-        split = { owners, nodes: [], positions: [] };
-        splits.set(index, split);
-        if (owners.length === 1) exclusive.set(members[0], split);
-      }
-      if (field.mergedNodes) {
-        for (const node of field.mergedNodes) split.nodes.push(node);
-      } else split.nodes.push(field.node);
-      split.positions.push(i);
-    } else if (base.children && field.children) {
-      let distance = 1;
-      let ref = field.definition.type;
-      while (ref.kind !== Kind.NamedType) {
-        if (ref.kind === Kind.ListType) distance++;
-        ref = ref.type;
-      }
-
-      const inherited = {
-        immediate: base.children.sets,
-        groups: Array.from(groups, ([group, nodes]) => {
-          let depths = descendants.get(group);
-          if (!depths) descendants.set(group, (depths = new Map()));
-          let owners = depths.get(distance);
-          if (!owners) {
-            owners = membersOf(group).map(owner => ({ ...owner, depth: owner.depth + distance }));
-            depths.set(distance, owners);
-          }
-          return {
-            owners,
-            sets: nodes.map(node => node.selectionSet!),
-          };
-        }),
-      };
-      const children = { sets: field.children.sets, concrete: new WeakMap(), inherited };
-      inline.push(
-        fieldRecord(field.node, field.definition, type, field, children, field.mergedNodes, true),
-      );
-    } else inline.push(field);
-  }
-
-  const staged: DeferredSelection[] = [];
-  function stage({ owners, nodes, positions }: SplitGroup) {
-    const scope = scopeFor(operation.scopes, [{ kind: Kind.SelectionSet, selections: nodes }]);
-    staged.push({ scope, owners, label: owners[0].label, positions });
-  }
-  for (const group of remaining) {
-    if (!overlaps.has(group)) staged.push({ ...group, insertion: insertions.get(group) });
-    const split = exclusive.get(group);
-    if (split) stage(split);
-  }
-
-  for (const split of splits.values()) if (split.owners.length > 1) stage(split);
-  return { fields: inline, deferred: staged };
-}
-
-// @ref LLP 0010#execution-and-validation-decisions
-export function collectMergedFields(
-  operation: OperationPlan,
-  scope: SelectionScope,
-  type: ObjectType,
-  variables: ValueMap,
-  stopped?: (pollClock?: boolean) => CollectionStop,
-): IncrementalSelection {
-  if (operation.hasFragmentArguments || hasCustomDefer(operation)) {
-    return collectIncrementalFields(operation, scope, type, variables, stopped);
-  }
-  try {
-    return {
-      fields: collectFields(
-        operation,
-        scope,
-        type,
-        variables,
-        false,
-        undefined,
-        true,
-        undefined,
-        false,
-        false,
-        undefined,
-        stopped,
-      ),
-      deferred: [],
-    };
-  } catch (error) {
-    if (!(error instanceof FragmentArgumentError)) throw error;
-    return collectIncrementalFields(operation, scope, type, variables, stopped);
-  }
+  return { keys, hasLiveWork };
 }
 
 export function collectIncrementalFields(
@@ -1457,21 +1243,10 @@ export function collectIncrementalFields(
     ? (pollClock = false): CollectionStop => (stop ??= stopped(pollClock))
     : undefined;
   try {
-    const inherited = scope.inherited;
-    const base = inherited ? scopeFor(operation.scopes, inherited.immediate) : scope;
     const deferred: DeferredSelection[] = [];
-    if (inherited) {
-      for (const { owners, sets } of inherited.groups) {
-        deferred.push({
-          scope: scopeFor(operation.scopes, sets),
-          label: owners[0].label,
-          owners,
-        });
-      }
-    }
     const fields = collectFields(
       operation,
-      base,
+      scope,
       type,
       variables,
       false,
@@ -1483,169 +1258,60 @@ export function collectIncrementalFields(
       deferCache,
       trackStop,
     );
-    function collectInline(): IncrementalSelection {
-      if (stop === 'abort') return { fields: [], deferred: [] };
+    if (stop === 'abort') return { fields: [], deferred: [] };
+    if (stop === 'timeout') {
       return {
-        fields: collectFields(
-          operation,
-          scope,
-          type,
-          variables,
-          false,
-          undefined,
-          true,
-          undefined,
-          false,
-          false,
-          deferCache,
-          trackStop,
-        ),
+        fields: deferred.length
+          ? collectFields(
+              operation,
+              scope,
+              type,
+              variables,
+              false,
+              undefined,
+              true,
+              undefined,
+              false,
+              false,
+              deferCache,
+              trackStop,
+            )
+          : fields,
         deferred: [],
       };
     }
-    if (stop && deferred.length) return collectInline();
     if (deferred.length === 0) return { fields, deferred };
 
-    const simple = !bindings && !operation.hasFragmentArguments && !customDefer;
-    const immediate = new Map(fields.map(field => [field.responseKey, field]));
-    const trackOwners = deferred.length > 1;
-    const owners = trackOwners
-      ? new Map<string, DeferredSelection | DeferredSelection[]>()
-      : undefined;
-    let stagedDirectives: Set<Directive> | undefined;
-    if (simple && trackOwners && operation.fragments.size) {
-      stagedDirectives = new Set();
-      for (const group of deferred) {
-        if (group.directive) stagedDirectives.add(group.directive);
-      }
-    }
-    const allowSplit = simple && (fields.length > 0 || trackOwners);
-    const overlaps = new Map<DeferredSelection, readonly Field[] | undefined>();
+    const keys = new Set(fields.map(field => field.responseKey));
     const remaining: DeferredSelection[] = [];
-    const probes = new Map<DeferredSelection, ReturnType<typeof probeDeferredGroup>>();
-    // @ref LLP 0010#execution-and-validation-decisions
-    const byScope =
-      simple && trackOwners ? new Map<SelectionScope, DeferredSelection>() : undefined;
-    const shared = new Map<DeferredSelection, DeferOwner[]>();
     for (const selection of deferred) {
-      const first = byScope?.get(selection.scope);
-      const cached = first && probes.get(first);
-      if (first && cached?.hasFields) {
-        let members = shared.get(first);
-        if (!members) {
-          shared.set(first, (members = [...ownership(first)]));
-          overlaps.set(first, cached.candidates);
+      const group = probeDeferredGroup(operation, selection.scope, type, variables);
+      if (!group.keys.length && !group.hasLiveWork) continue;
+      for (const key of group.keys) {
+        if (keys.has(key)) {
+          const merged = collectFields(
+            operation,
+            scope,
+            type,
+            variables,
+            false,
+            undefined,
+            true,
+            undefined,
+            false,
+            false,
+            deferCache,
+            trackStop,
+          );
+          if (stop === 'abort') return { fields: [], deferred: [] };
+          return { fields: merged, deferred: [] };
         }
-        for (const owner of ownership(selection)) members.push(owner);
-        continue;
+        keys.add(key);
       }
-      const group =
-        cached ??
-        probeDeferredGroup(
-          operation,
-          selection.scope,
-          type,
-          variables,
-          allowSplit,
-          immediate,
-          trackOwners,
-          stagedDirectives,
-        );
-      if (!first) byScope?.set(selection.scope, selection);
-      if (owners) probes.set(selection, group);
-      if (!group.hasFields && !group.hasLiveWork && (first || !group.needsMerge)) continue;
-
-      if (group.needsMerge) overlaps.set(selection, group.candidates);
-      if (owners && group.keys) {
-        for (const key of group.keys) {
-          const prior = owners.get(key);
-          if (!prior) {
-            owners.set(key, selection);
-            continue;
-          }
-
-          if (Array.isArray(prior)) prior.push(selection);
-          else {
-            overlaps.set(prior, probes.get(prior)!.candidates);
-            owners.set(key, [prior, selection]);
-          }
-          overlaps.set(selection, group.candidates);
-        }
-      }
-
       remaining.push(selection);
     }
 
-    for (const members of shared.values()) members.sort(compareOwners);
-
-    if (owners) {
-      const blocked: DeferredSelection[] = [];
-      for (const [group, candidates] of overlaps) if (!candidates) blocked.push(group);
-      for (const group of blocked) {
-        for (const key of probes.get(group)!.keys!) {
-          const list = owners.get(key);
-          if (!Array.isArray(list)) continue;
-
-          owners.delete(key);
-          for (const sibling of list) {
-            if (overlaps.get(sibling)) {
-              overlaps.set(sibling, undefined);
-              blocked.push(sibling);
-            }
-          }
-        }
-      }
-    }
-
-    if (!overlaps.size && (!inherited || !remaining.length)) return { fields, deferred: remaining };
-
-    const omitted = new Map<number, Map<Directive | SelectionSet, DeferredSelection>>();
-    let immediateSets: Set<SelectionSet> | undefined;
-    for (const selection of deferred) {
-      const representative = byScope?.get(selection.scope) ?? selection;
-      if (overlaps.has(representative)) continue;
-
-      const entry = selection.entry ?? 0;
-      let nodes = omitted.get(entry);
-      if (!nodes) omitted.set(entry, (nodes = new Map()));
-      if (selection.directive) nodes.set(selection.directive, selection);
-      else {
-        // @ref LLP 0010#execution-and-validation-decisions
-        immediateSets ??= new Set(base.sets);
-        for (const set of selection.scope.sets) {
-          if (!immediateSets.has(set)) nodes.set(set, selection);
-        }
-      }
-    }
-
-    const insertions = new Map<DeferredSelection, NonNullable<DeferredSelection['insertion']>>();
-    const merged = collectFields(
-      operation,
-      scope,
-      type,
-      variables,
-      false,
-      undefined,
-      true,
-      undefined,
-      false,
-      false,
-      deferCache,
-      trackStop,
-      { nodes: omitted, insertions },
-    );
-    if (stop) return collectInline();
-
-    return partitionOverlap(
-      operation,
-      type,
-      merged,
-      immediate,
-      remaining,
-      overlaps,
-      insertions,
-      shared,
-    );
+    return { fields, deferred: remaining };
   } finally {
     if (temporaryPrepared) bindings.prepared = undefined;
   }

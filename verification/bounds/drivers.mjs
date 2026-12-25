@@ -6,8 +6,6 @@ import { batchSignals } from './batch-signal-schedules.mjs';
 import { deliveryDeadline } from './deadline-schedules.mjs';
 import { engineWaveBatch } from './engine-wave-schedules.mjs';
 import { incrementalLifecycle } from './incremental-lifecycle-schedules.mjs';
-import { incrementalFanout } from './incremental-fanout-schedules.mjs';
-import { incrementalOverlap } from './incremental-overlap-schedules.mjs';
 import { incrementalPublish } from './incremental-publish-schedules.mjs';
 import { registration } from './registration-schedules.mjs';
 import { beforeNextTurn } from './schedule-helpers.mjs';
@@ -44,8 +42,6 @@ export const drivers = {
   BatchSignals: batchSignals,
   DeliveryDeadline: deliveryDeadline,
   IncrementalLifecycle: incrementalLifecycle,
-  IncrementalFanout: incrementalFanout,
-  IncrementalOverlap: incrementalOverlap,
   IncrementalPublish: incrementalPublish,
   EngineWaveBatch: engineWaveBatch,
 };

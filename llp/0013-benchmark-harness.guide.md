@@ -65,39 +65,6 @@ variables, mixed lists and defaults. The second calls two argumentless
 scalar resolvers on each of 50,000 rows. Keep callback metadata and
 writable argument records available even if these resolvers ignore them.
 
-Run `pnpm run bench execution.bench.ts -t "defer overlap"` for 512 rows
-with a shared list or per-row defer. Check full frames under caps of zero,
-one, 256 and Infinity. Compare 128 and 512 labelled spreads of a fragment
-with as many aliases under a zero cap. Separate freshly parsed queries
-from repeated execution. Include direct disjoint groups, fully repeated
-leaves and partial overlap. Compare initial latency and full iterator
-drain separately when patch counts differ.
-
-After `pnpm run build`, run `pnpm --filter ./bench run defer-planning`
-to measure the workspace executor. For a comparison, set
-`GQQQL_DEFER_BASELINE` to the absolute path of a separately built
-execution package's ESM `dist/index.js` with the same dependency versions.
-For example, before rebuilding, copy the entire execution `dist` directory
-to a separate directory alongside it so relative chunk imports and
-workspace dependency resolution still work. Keep the comparison local.
-Compare complete frames across builds and check reconstructed data, patch
-counts and completion before using the measurements. Reject reused pending
-IDs, patches without a live ID and writes to fields already delivered at
-the same response path.
-
-Compare fresh documents including parsing with reused documents. Validate
-outside the clock and drain each result. Include narrow and wide selections,
-repetition within one group, late collisions with immediate and deferred
-keys, a deep chain, a list of objects and promise-returning resolvers.
-Check repeated named spreads that share local defers and an inherited
-fragment that adds a field under an immediate child.
-Use four processes per build, alternating order in paired comparisons.
-Warm up each workload for 220 ms and measure nine
-45 ms laps per case. Report percentiles of lap averages. Sample allocation
-and minor GC pauses in two separate pairs with a 120 ms warmup and
-200 ms per case, excluding forced major pauses. These samples measure
-allocation churn, not retained heap. Record power settings with the report.
-
 Run `pnpm run bench execution.selection` for the native resolver selection
 workload. Compare plain, rich and batch dispatch without inspection, then
 one and sixteen nested lookups on a single factory result, and iteration

@@ -13,9 +13,7 @@ const models = checks.filter(spec => spec.model);
 
 test('the projection rejects gaps, disconnected paths and duplicates', () => {
   for (const { model } of models) {
-    const first = model.plans.find(plan => plan.path.length >= 3);
-    assert.ok(first, model.name);
-    const rest = model.plans.filter(plan => plan !== first);
+    const [first, ...rest] = model.plans;
     const check = plans => checkProjection({ ...model, plans });
     assert.throws(() => check([]), /missing plans/);
     assert.throws(() => check([first, first, ...rest]), /duplicate plan/);
@@ -37,9 +35,7 @@ test('mandatory paths and seeded walks follow the checked graph from an initial 
     'DeliveryDeadline',
     'EngineWaveBatch',
     'HttpBatch',
-    'IncrementalFanout',
     'IncrementalLifecycle',
-    'IncrementalOverlap',
     'IncrementalPublish',
     'Registration',
     'StreamNullable',
@@ -354,23 +350,5 @@ test('only a release after unsubscribe contributes a late observation', async ()
       trace.filter(name => name === 'accepted').length,
       steps.slice(0, close).filter(step => step.accept).length,
     );
-  }
-});
-
-test('overlap schedules exercise selective expiry, mixed admission and both sibling orders', () => {
-  const { plans } = models.find(spec => spec.model.name === 'IncrementalOverlap').model;
-  for (const cap of [0, 1, 2]) {
-    const repeat = plans.find(p => p.shape === 'repeat' && p.cap === cap);
-    assert.deepEqual(repeat.order, [[...['dab', 'da', 'a'][cap]]]);
-    const expired = plans.find(p => p.shape === 'expiry' && p.cap === cap);
-    assert.deepEqual(expired.errors, ['c', 'a', 'b', 'd']);
-  }
-  const rows = plans.filter(p => p.shape === 'rows');
-  assert.deepEqual(rows.find(p => p.cap === 1).order, [['a', 'end'], ['a', 'b', 'end']]);
-  for (const job of ['tail', 'left']) {
-    const first = rows.filter(p => p.steps[1]?.settle === job);
-    assert.ok(first.some(p => p.steps[2]?.buffered === 1 && p.discard));
-    assert.ok(first.some(p => p.steps[2]?.publish?.length === 1 && !p.discard));
-    assert.ok(first.some(p => p.steps[3]?.publish?.length === 2));
   }
 });

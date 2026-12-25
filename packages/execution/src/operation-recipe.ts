@@ -72,7 +72,6 @@ export class RecipeScope implements SelectionScope {
   constructor(
     readonly sets: readonly SelectionSet[],
     readonly coordinate?: string,
-    readonly inherited?: SelectionScope['inherited'],
   ) {}
 
   get concrete(): SelectionScope['concrete'] {
@@ -146,8 +145,6 @@ export interface CompiledRecipe extends InputRecipe {
 }
 
 interface Program extends CompiledRecipe {
-  readonly merged?: boolean;
-  alternative?: Program | null;
   readonly hasFragmentArguments: boolean;
   readonly asyncLists: boolean;
   readonly delivery: boolean;
@@ -270,12 +267,10 @@ export function rememberOperationRecipe(
   appliesTo: typeof acceptsTypeCondition,
   collectIncremental?: typeof collectIncrementalFields,
   host?: RecipeCache,
-  merged = false,
 ): Program | undefined {
   const cache = host ?? programs;
   const previous = cache.get(template.document);
   const existing = typeof previous === 'object' ? previous : undefined;
-  let alternateFor: Program | undefined;
   if (existing) {
     const current = findOperationRecipe(
       template.document,
@@ -284,11 +279,7 @@ export function rememberOperationRecipe(
       template.operation,
       host,
     );
-    if (current !== null) {
-      if (!current?.delivery || !!current.merged === merged) return current;
-      if (current.alternative !== undefined) return current.alternative ?? undefined;
-      alternateFor = current;
-    }
+    if (current !== null) return current;
   }
 
   const budget = existing?.budget ?? { remaining: valid ? documentBudget(template.document) : 0 };
@@ -344,7 +335,6 @@ export function rememberOperationRecipe(
       hasFragmentArguments: !!template.hasFragmentArguments,
       asyncLists,
       delivery: collectIncremental !== undefined,
-      merged,
       projection: undefined,
       operation: template.operation,
       rootType: template.rootType,
@@ -352,12 +342,6 @@ export function rememberOperationRecipe(
       cursorTarget,
     };
   }
-  if (alternateFor) {
-    if (!program) budget.remaining = Math.max(0, budget.remaining - 64);
-    alternateFor.alternative = program ?? null;
-    return program;
-  }
-
   let fallback: InputRecipe | undefined;
   if (!program) {
     budget.remaining = Math.max(0, budget.remaining - 64);
@@ -506,7 +490,6 @@ export function recipeResolverViews(operation: OperationPlan): RecipeResolverVie
 function lookupRecipe(prepared: Iterable<RecipeScope>): OperationRecipe {
   const index: RecipeIndex = new WeakMap();
   for (const scope of prepared) {
-    if (scope.inherited) continue;
     const first = scope.sets[0];
     let bucket = index.get(first);
     if (!bucket) index.set(first, (bucket = []));
@@ -638,7 +621,7 @@ function buildOperationRecipe(
     if (baked) return baked;
 
     const sets = scope.sets;
-    baked = new RecipeScope(sets, scope.coordinate, scope.inherited);
+    baked = new RecipeScope(sets, scope.coordinate);
     scopes.set(scope, baked);
     return baked;
   }
@@ -657,7 +640,6 @@ function buildOperationRecipe(
   const dynamicDefer =
     deferDef !== undefined && !builtinArguments(activeDeferSchema, deferDef.arguments);
   const visited = new Map<SelectionScope, Set<ObjectType>>();
-  const ownerLists = new Set<object>();
   const setsSeen = new Set<SelectionSet>();
   const inspection: SelectionSet[] = [];
   function bakeFields(source: readonly FieldPlan[]): DispatchField[] | undefined {
@@ -746,16 +728,6 @@ function buildOperationRecipe(
     if (types.has(type)) continue;
     types.add(type);
     remaining -= 96 + scope.sets.length * 8;
-    if (scope.inherited) {
-      remaining -= 96 + scope.inherited.immediate.length * 8;
-      for (const { owners, sets } of scope.inherited.groups) {
-        remaining -= 96 + sets.length * 8;
-        if (!ownerLists.has(owners)) {
-          ownerLists.add(owners);
-          for (const owner of owners) remaining -= 64 + (owner.label?.length ?? 0) * 2;
-        }
-      }
-    }
     if (remaining < 0) return;
 
     if (type.name.startsWith('__')) expansion = 'unknown';
@@ -837,21 +809,9 @@ function buildOperationRecipe(
 
       const bakedDeferred: DeferredSelection[] = [];
       for (const selection of partitioned.deferred) {
-        remaining -=
-          (selection.owners?.length ?? 0) * 64 +
-          (selection.insertion ? 48 : 0) +
-          (selection.positions?.length ?? 0) * 8 +
-          64 +
-          (selection.label?.length ?? 0) * 2 +
-          selection.scope.sets.length * 8;
+        remaining -= 64 + (selection.label?.length ?? 0) * 2 + selection.scope.sets.length * 8;
         if (remaining < 0) return;
-        bakedDeferred.push({
-          scope: bake(selection.scope),
-          label: selection.label,
-          owners: selection.owners,
-          positions: selection.positions,
-          insertion: selection.insertion,
-        });
+        bakedDeferred.push({ scope: bake(selection.scope), label: selection.label });
         queue.push({ scope: selection.scope, type });
       }
 

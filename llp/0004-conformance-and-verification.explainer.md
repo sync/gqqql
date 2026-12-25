@@ -223,19 +223,6 @@ shrink toward shorter legal paths. Use the usual replay and trace commands, for 
   `DeliveryDeadline.tla` across incremental and subscription deliveries,
   checking input timeouts, list-admission expiry with fast arrays, generic
   iterables and loaders, non-null bubbling and disconnects.
-- [IncrementalFanout](../verification/bounds/incremental-fanout-schedules.mjs)
-  replays two list items under one ID and two fragments sharing a required
-  field. Check caps zero through four, each publication order, cancellation,
-  surviving rows and shared terminal failures. Also replay two buffered
-  rows in one frame and a child deferred under a running parent. Check
-  that the child is announced on publication and can run on later demand.
-  Only the model discards before initial announcement, before synchronous
-  child staging or immediately before publishing settled results.
-- [IncrementalOverlap](../verification/bounds/incremental-overlap-schedules.mjs)
-  checks timeout paths, merged row order, resolver calls, labels and descendant
-  placement with caps zero through two. Replay independent and coalesced
-  publication and cancellation before demand, while running and with a buffered
-  sibling. Only the model discards a fully settled batch before publication.
 - [IncrementalLifecycle](../verification/bounds/incremental-lifecycle-schedules.mjs)
   runs `IncrementalLifecycle.tla` over sibling `@defer` and `@stream` units in
   both announcement orders, checking synchronous defer invalidation, flush

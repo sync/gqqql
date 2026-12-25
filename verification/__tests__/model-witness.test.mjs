@@ -33,7 +33,7 @@ function fixture(module, scenario, name) {
   return { probe, result: { status, output } };
 }
 
-test('checks streams, incremental overlaps, HTTP limits and installed properties', () => {
+test('checks both stream scenarios, the HTTP limit domain and the two installed properties', () => {
   expect(evidence.map(({ module, scenario, kind, property, name, control }) =>
     [module, scenario, kind, property, name, control ? 'control' : 'witness'].join(' '),
   )).toEqual([
@@ -41,22 +41,6 @@ test('checks streams, incremental overlaps, HTTP limits and installed properties
     'StreamBatch.tla nonNull INVARIANT ValidBatchEmission StagedPrefix witness',
     'StreamBatch.tla nullable INVARIANT LoaderNullEnforcesBoundary LoaderNull control',
     'StreamBatch.tla nullable INVARIANT ValidBatchEmission StagedPrefix witness',
-    'IncrementalFanout.tla default INVARIANT Bounded ChildDiscard witness',
-    'IncrementalFanout.tla default INVARIANT Bounded TwoBuffered witness',
-    'IncrementalFanout.tla default INVARIANT Lifetime ChildVisible witness',
-    'IncrementalFanout.tla default INVARIANT Bounded SharedBuffer witness',
-    'IncrementalFanout.tla default INVARIANT Lifetime PartialRow witness',
-    'IncrementalFanout.tla default INVARIANT Publication TwoOwnersFail witness',
-    'IncrementalFanout.tla default PROPERTY Progress AllPublished witness',
-    'IncrementalOverlap.tla default INVARIANT Partition TransitiveBridge witness',
-    'IncrementalOverlap.tla default INVARIANT Partition RepeatedSpread witness',
-    'IncrementalOverlap.tla default INVARIANT Placement ChildSuffix witness',
-    'IncrementalOverlap.tla default INVARIANT Retained BufferedDiscard witness',
-    'IncrementalOverlap.tla default INVARIANT Retained PartialPublish witness',
-    'IncrementalOverlap.tla default INVARIANT OverflowOrder MixedRows witness',
-    'IncrementalOverlap.tla default INVARIANT OverflowOrder RepeatedOverflow witness',
-    'IncrementalOverlap.tla default INVARIANT DeadlineOnce InterruptedMerge witness',
-    'IncrementalOverlap.tla default PROPERTY Terminates FullQueue witness',
     'HttpBatch.tla default INVARIANT Bounded Limit1 witness',
     'HttpBatch.tla default INVARIANT Bounded Limit2 witness',
     'HttpBatch.tla default INVARIANT Bounded Limit3 witness',

@@ -78,62 +78,6 @@ export const models = {
     minPaths: 294,
     minEdges: 82,
   },
-  IncrementalFanout: {
-    load: () => specification('execution', 'IncrementalFanout'),
-    choices: ({ value, out }) => out.filter(edge =>
-      edge.action !== 'Discard' || (value.phase !== 'staged' && !value.ready.elements.length &&
-        !out.some(next => next.action === 'StageChild'))),
-    translate(path) {
-      const { shape, cap, jobs, ids } = path[0].to.value;
-      if (shape === 'nested') return {
-        shape, cap, actions: path.map(edge => edge.action),
-        notices: path.filter(edge => edge.action === 'Publish').map(edge => [...edge.to.value.ids.elements]),
-      };
-      const steps = path.filter(edge => edge.action === 'Publish').map(({from, to}) => ({
-        batch: [...from.value.ready.elements],
-        job: from.value.ready.elements[0],
-        fail: !!from.value.failed.elements.length,
-        completed: from.value.ids.elements.filter(id => !to.value.ids.elements.includes(id)).sort(),
-        errors: [...to.value.errors.elements].sort(),
-        more: to.value.phase !== 'done',
-      }));
-      return {
-        shape, cap, jobs: [...jobs.elements].sort(), ids: [...ids.elements].sort(), steps,
-        demand: path.some(edge => edge.action === 'Demand'),
-        discard: path.at(-1).action === 'Discard',
-      };
-    },
-    minPaths: 91,
-    minEdges: 193,
-  },
-  IncrementalOverlap: {
-    load: () => specification('execution', 'IncrementalOverlap'),
-    // NOTE(@kitten): A fully settled batch is published immediately, before return() can intervene.
-    choices: ({ value, out }) => out.filter(edge =>
-      edge.action !== 'Discard' || value.buffered.elements.length < value.jobs.elements.length),
-    translate(path) {
-      const { shape, cap, initial, jobs } = path[0].to.value;
-      const { order, phase, delivered } = path.at(-1).to.value;
-      if (shape === 'expiry') return { shape, cap, errors: [...order.range] };
-      const steps = path.slice(1).map(({ action, from, to }) => {
-        if (action.startsWith('Settle(')) {
-          return { settle: removed(to.value.buffered, from.value.buffered) };
-        }
-        if (action === 'Finish') return { publish: [...from.value.buffered.elements].sort() };
-        return { action, buffered: from.value.buffered.elements.length };
-      });
-      return {
-        shape, cap, steps,
-        order: order.range.map(row => [...row.range]),
-        initial: [...initial.elements].sort(),
-        jobs: [...jobs.elements].sort(),
-        discard: phase === 'cancelled',
-        delivered: [...delivered.elements].sort(),
-      };
-    },
-    minPaths: 80,
-    minEdges: 149,
-  },
   IncrementalPublish: {
     load: () => specification('execution', 'IncrementalPublish'),
     choices: incrementalPublishChoices,

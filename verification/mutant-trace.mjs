@@ -43,9 +43,9 @@ function replayModel(directory, module) {
     const spec = model.definitions.find(def => def.name === 'Spec');
     if (spec) {
       const expression = textAt(source, spec.bodyRange).replace(/\s+/g, '');
-      const match = /^(?:\/\\)?Init\/\\\[\]\[Next\]_([vV]ars)(\/\\WF_\1\((Next|Advance)\))?$/.exec(expression);
+      const match = /^(?:\/\\)?Init\/\\\[\]\[Next\]_([vV]ars)(\/\\WF_\1\(Next\))?$/.exec(expression);
       if (!match || fairness !== undefined) throw new Error(`${file}: unsupported replay specification`);
-      fairness = match[2] ? ` /\\ WF_${match[1]}(${match[3]})` : '';
+      fairness = match[2] ? ` /\\ WF_${match[1]}(Next)` : '';
     }
   }
   visit(module);

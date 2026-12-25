@@ -241,35 +241,6 @@ Under weak fairness delivery terminates.
 - `IncrementalLifecycle.tla INVARIANT PreInitialFieldErrorLimit PostInitialFieldErrorLimitCleanup PostInitialFieldErrorLimitCompletesAll`
 - `IncrementalLifecycle.tla PROPERTY EventuallyTerminates`
 
-### Incremental fanout
-
-[Shared delivery](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
-counts one reservation per owner of each job through publication or discard.
-Only live fragments have outstanding IDs after announcement. The last job
-completes each owner. Shared terminal failures reach both owners, while a
-failed list item leaves its sibling eligible. Two settled rows can remain
-buffered together. A running parent may reserve a hidden child. Publication
-frees the parent slot and exposes the child for demand. Cancellation
-releases hidden reservations. Delivery terminates under weak fairness
-of non-cancellation steps.
-
-- `IncrementalFanout.tla INVARIANT Bounded Lifetime Publication`
-- `IncrementalFanout.tla PROPERTY Progress`
-
-### Incremental overlap
-
-[Overlapping fields](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
-keep disjoint groups eligible, deliver merged fields once at the correct path
-and retain reservations for buffered work until publication or discard.
-Overflow preserves merged order per row and the earliest position of
-an inner defer reached by repeated spreads. Expiry during recollection reports
-each field once and leaves no staged selections. Apply weak fairness to
-delivery progress alone. Cancellation remains optional so a full queue
-that cannot advance violates termination even when discard is enabled.
-
-- `IncrementalOverlap.tla INVARIANT Partition Placement Retained OverflowOrder DeadlineOnce`
-- `IncrementalOverlap.tla PROPERTY Terminates`
-
 ### Incremental publish
 
 [Nested publication](0010-incremental-delivery.guide.md#execution-and-validation-decisions)
