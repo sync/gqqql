@@ -54,6 +54,15 @@ function holds(value: any, [key, ...rest]: readonly string[]): boolean {
   return key in value && holds(value[key], rest);
 }
 
+function delivered(value: any, keys: readonly string[]): string[] {
+  if (value === null || typeof value !== 'object') return [];
+  if (Array.isArray(value)) return value.flatMap(item => delivered(item, keys));
+  return Object.entries(value).flatMap(([key, child]) => {
+    const path = [...keys, key];
+    return [path.join('.'), ...delivered(child, path)];
+  });
+}
+
 async function idle(): Promise<void> {
   for (let turn = 0; turn < 4; turn++) await new Promise(resolve => setImmediate(resolve));
 }
@@ -138,6 +147,10 @@ export async function observeOverlap(
         const work = active.get(patch.id);
         assert.ok(work, 'a patch names an active fragment');
         const path: IncrementalPath = [...work.path, ...(patch.subPath ?? [])];
+        const keys = path.filter(key => typeof key === 'string');
+        for (const field of delivered(patch.data, keys)) {
+          assert.ok(selected.get(work.label)?.has(field), `${work.name} selects ${field}`);
+        }
         merge(at(path), copy(patch.data));
         const errors: IncrementalPath[] = (patch.errors ?? []).map(pathOf);
         for (const error of errors) {
@@ -169,7 +182,6 @@ export async function observeOverlap(
     ended = true;
   })().catch((cause: unknown) => {
     failure = cause;
-    ended = true;
   });
 
   await idle();
