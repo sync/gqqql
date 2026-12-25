@@ -1,6 +1,6 @@
 {
   "name": "@gqqql/graphql-js",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "GraphQL.js-compatible schema, AST and execution APIs backed by gqqql",
   "license": "MIT",
   "type": "module",

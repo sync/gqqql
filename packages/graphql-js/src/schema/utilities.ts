@@ -1,12 +1,6 @@
 import { Kind, type FieldDefinition, type TypeSystemDefinition } from '@gqqql/ast';
 import { sharedArray } from '@gqqql/ast/internal';
-import {
-  profileSchemaFromSDL,
-  schemaDefinition,
-  schemaDocumentDefinitions,
-  schemaProfile,
-  selectDirectives,
-} from '@gqqql/schema/internal';
+import { rebuildSchema } from './programmatic';
 import { toNativeSchema, wrapExtendedSchema, type GraphQLSchema } from './schema';
 import type { IntrospectionOptions } from './index';
 
@@ -91,20 +85,12 @@ function sortDefinition(node: TypeSystemDefinition): TypeSystemDefinition {
 
 /** Returns a schema with types and their members sorted by name. */
 export function lexicographicSortSchema(schema: GraphQLSchema): GraphQLSchema {
-  const native = toNativeSchema(schema);
-  const facts = schemaDocumentDefinitions(native);
-  const root = facts.some(node => node.kind === Kind.Schema && !node.extension)
-    ? undefined
-    : schemaDefinition(native);
-  const definitions = ordered(root ? [root, ...facts] : facts, byDefinition, sortDefinition);
-  const sorted = profileSchemaFromSDL(
-    { kind: Kind.SchemaDocument, definitions },
-    schemaProfile(native),
+  const sorted = rebuildSchema(
+    toNativeSchema(schema),
+    nodes => ordered(nodes, byDefinition, sortDefinition),
+    compare,
   );
-  return wrapExtendedSchema(
-    selectDirectives(sorted, [...native.directives.keys()].sort(compare)),
-    schema,
-  );
+  return wrapExtendedSchema(sorted, schema);
 }
 
 /** Builds an introspection query with the requested optional fields. */

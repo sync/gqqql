@@ -87,7 +87,7 @@
               "SignalScopes.add/scopes": "@ref LLP 0009#executor"
             },
             "packages/execution/src/execute.ts": {
-              "execute/collected": "@ref LLP 0009#executor"
+              "eventExecutor/collected": "@ref LLP 0009#subscription-source-failures"
             },
             "packages/execution/src/incremental.ts": {
               "IncrementalDelivery.source/cursors": "@ref LLP 0010#execution-and-validation-decisions",
@@ -117,6 +117,7 @@
               "findOperationRecipe/cache.set/2": "@ref LLP 0009#operation-recipes"
             },
             "packages/graphql-js/src/execution.ts": {
+              "subscriptions": "@ref LLP 0011#subscription-boundary",
               "routingBySchema": "@ref LLP 0011#resolver-routing-by-coordinate",
               "routing/authored": "@ref LLP 0011#resolver-routing-by-coordinate"
             },
@@ -139,7 +140,31 @@
               "GraphQLSchema.implementations": "@ref LLP 0011#resolver-routing-by-coordinate",
               "wrappers": "@ref LLP 0011#resolver-routing-by-coordinate"
             },
+            "packages/graphql-js/src/schema/types.ts": {
+              "foreignDefaults": "@ref LLP 0011#variable-and-argument-adaptation"
+            },
+            "packages/graphql-js/src/schema/untyped.ts": {
+              "readValue/active/nested-binding": "@ref LLP 0011#variable-and-argument-adaptation",
+              "untypedLiteral/active/nested-binding": "@ref LLP 0011#variable-and-argument-adaptation"
+            },
+            "packages/graphql-js/src/schema/values.ts": {
+              "prepareLiteral/active": "@ref LLP 0011#variable-and-argument-adaptation",
+              "coerced/active": "@ref LLP 0011#variable-and-argument-adaptation",
+              "coerced/prepared/nested-binding": "@ref LLP 0011#variable-and-argument-adaptation",
+              "coerced/objects": "@ref LLP 0011#variable-and-argument-adaptation",
+              "result/active": "@ref LLP 0011#variable-and-argument-adaptation",
+              "objectInputs/byName": "@ref LLP 0011#variable-and-argument-adaptation",
+              "compositeDefaults": "@ref LLP 0011#variable-and-argument-adaptation",
+              "completedDefaults": "@ref LLP 0011#variable-and-argument-adaptation",
+              "printableDefaults": "@ref LLP 0011#variable-and-argument-adaptation",
+              "internalDefaults": "@ref LLP 0011#variable-and-argument-adaptation",
+              "occurrenceDefaults": "@ref LLP 0011#variable-and-argument-adaptation",
+              "scalarDefaults": "@ref LLP 0011#variable-and-argument-adaptation"
+            },
             "packages/graphql-js/src/schema/views.ts": {
+              "editedBindings": "@ref LLP 0011#variable-and-argument-adaptation",
+              "trackFallback/clearedInputs": "@ref LLP 0011#variable-and-argument-adaptation",
+              "pendingDefaults/changedDefaults": "@ref LLP 0011#variable-and-argument-adaptation",
               "createViews/types": "@ref LLP 0011#shapes-at-the-boundary-decided",
               "createViews/directives": "@ref LLP 0011#shapes-at-the-boundary-decided"
             },
@@ -151,6 +176,9 @@
             },
             "packages/graphql-js/src/validation-incremental.ts": {
               "labels": "@ref LLP 0010#execution-and-validation-decisions"
+            },
+            "packages/printer/src/projection.ts": {
+              "projections": "@ref LLP 0003#ast-shape"
             },
             "packages/validation/src/context.ts": {
               "createContext/noFragments": "@ref LLP 0008#empty-reference-inputs-at-document-exit"

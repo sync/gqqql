@@ -35,7 +35,10 @@ try {
     }
     packages++;
   }
+  symlinkSync(join(root, 'packages/graphql-js'), join(directory, 'node_modules/graphql'));
+  const shimProbe = readFileSync(join(root, 'bench/compat/probe-types.mts.fixture'), 'utf8');
   for (const mode of ['mts', 'cts']) {
+    writeFileSync(join(directory, 'shim.' + mode), shimProbe);
     writeFileSync(join(directory, 'consumer.' + mode), entries.map((entry, i) =>
       `import * as entry${i} from ${JSON.stringify(entry)}; void entry${i};`).join('\n'));
   }
@@ -94,7 +97,7 @@ import { coerceVariables } from '@gqqql/values';
   for (const file of ['consumer.mjs', 'consumer.cjs']) execFileSync(process.execPath, [join(directory, file)], { stdio: 'pipe' });
   assert.equal(packages, 13);
   assert.equal(entries.length, 209);
-  console.log(`All-export consumers passed: ${packages} packages, ${entries.length} export paths, ${entries.length * 2} runtime imports, ${examples} README examples, a strict Node10 consumer and 2 strict NodeNext consumers covering both formats without source conditions.`);
+  console.log(`All-export consumers passed: ${packages} packages, ${entries.length} export paths, ${entries.length * 2} runtime imports, ${examples} README examples, a strict Node10 consumer and strict NodeNext consumers for all exports and shim compatibility in both formats without source conditions.`);
 } catch (error) {
   if (error.stdout) process.stderr.write(error.stdout);
   if (error.stderr) process.stderr.write(error.stderr);

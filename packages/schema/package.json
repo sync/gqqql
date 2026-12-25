@@ -1,6 +1,6 @@
 {
   "name": "@gqqql/schema",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Immutable native GraphQL schemas, validation, introspection and coordinates",
   "license": "MIT",
   "type": "module",

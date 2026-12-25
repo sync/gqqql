@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import { Kind } from '@gqqql/ast';
 import type { Field, Node, SchemaDocument, StringValue } from '@gqqql/ast';
 import { print } from '../index';
+import { projectedScalar } from '../internal';
 
 const string = (value: string, block = false): StringValue => ({ kind: Kind.String, value, block });
 const textType = { kind: Kind.NamedType, name: 'String' } as const;
@@ -281,4 +282,24 @@ test('keeps query explicit when shorthand would start the preceding SDL body', (
   expect(print({ kind: Kind.Document, definitions: [bodylessType, query, scalar, query] })).toBe(
     'type T\n\nquery {}\n\nscalar S\n\n{}',
   );
+});
+
+test('projects only the owned scalar occurrence at print time', () => {
+  let calls = 0;
+  const original = string('');
+  const projected = projectedScalar(Kind.String, () => ({
+    kind: Kind.List,
+    items: [string(String(++calls))],
+  }));
+  expect(print(original)).toBe('""');
+  expect(print({ ...projected })).toBe('""');
+  expect(calls).toBe(0);
+  expect(print(projected)).toBe('["1"]');
+  expect(print(projected)).toBe('["2"]');
+});
+
+test('prints ordinary negative zero independently of a projected default', () => {
+  const projected = projectedScalar(Kind.Int, () => ({ kind: Kind.Int, value: '0' }));
+  expect(print(projected)).toBe('0');
+  expect(print({ ...projected })).toBe('-0');
 });

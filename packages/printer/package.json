@@ -1,6 +1,6 @@
 {
   "name": "@gqqql/printer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Print native GraphQL executable, schema, value and coordinate ASTs",
   "license": "MIT",
   "type": "module",

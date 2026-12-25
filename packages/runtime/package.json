@@ -1,6 +1,6 @@
 {
   "name": "@gqqql/runtime",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "GraphQL runtime with feature-bound execution, HTTP and WebSocket transports",
   "license": "MIT",
   "type": "module",

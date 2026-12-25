@@ -6,6 +6,7 @@ import { Parser } from '@gqqql/graphql-js/language/parser';
 import { isObjectLike } from '@gqqql/graphql-js/jsutils/isObjectLike';
 import { shimSchemaProperties } from './shim-schema.mjs';
 import { shimValueProperties } from './shim-values.mjs';
+import { shimDefaultProperties } from './shim-defaults.mjs';
 import { shimExecutionProperties } from './shim-execution.mjs';
 import { shimValidationProperties } from './shim-validation.mjs';
 import { matrix } from '../harness/property.mjs';
@@ -33,6 +34,7 @@ export function shimLanguageProperties(suite) {
   shimValidationProperties(suite);
   shimSchemaProperties(suite);
   shimValueProperties(suite);
+  shimDefaultProperties(suite);
   property({
     name: 'shim compact tokens',
     states: ['lexed', 'compact', 'parsed', 'limit'],

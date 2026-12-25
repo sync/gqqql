@@ -8,7 +8,7 @@ import {
   schemaFromSDL,
   validateSchema as validateNativeSchema,
 } from '@gqqql/schema';
-import { profileSchemaFromNativeTypes } from '@gqqql/schema/internal';
+import { fieldPolicyDeclarations, profileSchemaFromNativeTypes } from '@gqqql/schema/internal';
 import { getIntrospectionQuery, graphqlSync } from '../../index';
 import * as language from '../../language';
 import { parse } from '../../language';
@@ -19,6 +19,7 @@ import {
   buildSchema,
   extendSchema,
   introspectionFromSchema,
+  lexicographicSortSchema,
   getNamedType,
   GraphQLDirective,
   GraphQLSkipDirective,
@@ -43,6 +44,26 @@ test('defers programmatic schema validation until explicit validation or request
   expect(() => validateSchema(schema)).toThrow(TypeError);
   expect(() => assertValidSchema(schema)).toThrow(TypeError);
   expect(() => graphqlSync({ schema, source: '{ q }' })).toThrow(TypeError);
+});
+
+test('rebuilds inherited field policies from declarations after default edits and sorting', () => {
+  const fieldPolicies = { 'Search.find': { costWeight: 10 } };
+  const original = schemaFromSDL(
+    parseSchema(`
+    interface Search { find(n: Int = 1): Int }
+    type Query implements Search { find(n: Int = 1): Int }
+  `),
+    { fieldPolicies },
+  );
+  const wrapped = wrapSchema(original);
+  wrapped.getQueryType()!.getFields().find.args[0].default = { value: 2 };
+  expect(validateSchema(wrapped)).toEqual([]);
+  for (const schema of [wrapped, lexicographicSortSchema(wrapped)]) {
+    const native = toNativeSchema(schema);
+    expect(fieldPolicyDeclarations(native)).toBe(fieldPolicies);
+    expect(native.fieldPolicies?.['Query.find']).toEqual({ costWeight: 10 });
+    expect(printSchema(schema)).toContain('find(n: Int = 2)');
+  }
 });
 
 test('validates a wrapped foreign field without a type before executing a request', () => {

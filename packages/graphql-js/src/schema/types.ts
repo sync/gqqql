@@ -1,3 +1,4 @@
+import type { ConstValue } from '@gqqql/ast';
 import type {
   ConstValueNode,
   DirectiveDefinitionNode,
@@ -115,39 +116,140 @@ export interface GraphQLArgument extends GraphQLArgumentConfig {
   defaultValue: unknown;
 }
 
-function makeArgument(config: GraphQLArgumentConfig, name: string): GraphQLArgument {
-  return {
+export interface ListPosition {
+  children?: Map<string | number, ListPosition>;
+  reads?: WeakMap<object, { items: readonly unknown[] | undefined } | { error: unknown }>;
+}
+
+export interface DefaultSlot {
+  lists?: ListPosition;
+  readSDL?: () => unknown;
+  fallback?: {
+    literal: ConstValue;
+    prepare: () => { value: unknown } | { literal: ConstValue; save: (value: unknown) => void };
+  };
+  source?: GraphQLDefaultInput;
+  type?: GraphQLInputType;
+  literal?: ConstValue;
+}
+
+const foreignDefaults = new WeakMap<GraphQLArgument, DefaultSlot>();
+
+const argumentState = Symbol('argument state');
+interface ArgumentState {
+  owner: string;
+  slot?: DefaultSlot;
+}
+
+type OwnedArgument = GraphQLArgument & { [argumentState]: ArgumentState };
+
+function stateOf(argument: GraphQLArgument): ArgumentState | undefined {
+  return (argument as OwnedArgument)[argumentState];
+}
+
+export function ownArgument(argument: GraphQLArgument, owner: string) {
+  return Object.defineProperty(argument, argumentState, { value: { owner } });
+}
+
+export function inputCoordinate(owner: string, name: string) {
+  return owner.includes('.') || owner.startsWith('@')
+    ? owner + '(' + name + ':)'
+    : owner + '.' + name;
+}
+
+export function argumentCoordinate(argument: GraphQLArgument) {
+  const owner = stateOf(argument)?.owner;
+  return owner ? inputCoordinate(owner, argument.name) : argument.name;
+}
+
+export function defaultSlot(argument: GraphQLArgument) {
+  const state = stateOf(argument);
+  if (state) return (state.slot ??= {});
+  let slot = foreignDefaults.get(argument);
+  if (slot === undefined) foreignDefaults.set(argument, (slot = {}));
+  return slot;
+}
+
+export function hasPreparedList(argument: GraphQLArgument) {
+  const state = stateOf(argument);
+  const slot = state ? state.slot : foreignDefaults.get(argument);
+  return !!slot?.type && isListType(getNullableType(slot.type));
+}
+
+export function clearedFallback(argument: GraphQLArgument) {
+  return stateOf(argument)?.slot?.fallback;
+}
+
+export function resetDefault(argument: GraphQLArgument) {
+  (argument as OwnedArgument)[argumentState].slot = undefined;
+}
+
+export function registerViewDefault(argument: GraphQLArgument, slot: DefaultSlot) {
+  (argument as OwnedArgument)[argumentState].slot = slot;
+}
+
+type ArgumentRecord = OwnedArgument & {
+  [argumentState]: { config: GraphQLArgumentConfig };
+};
+
+function writeArgument(argument: ArgumentRecord, key: string, value: unknown) {
+  Object.defineProperty(argument, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+const argumentAccessors = {
+  default: {
+    enumerable: true,
+    configurable: true,
+    get(this: ArgumentRecord) {
+      return this[argumentState].config.default;
+    },
+    set(this: ArgumentRecord, value: unknown) {
+      writeArgument(this, 'default', value);
+    },
+  },
+  defaultValue: {
+    enumerable: true,
+    configurable: true,
+    get(this: ArgumentRecord) {
+      return this[argumentState].config.defaultValue;
+    },
+    set(this: ArgumentRecord, value: unknown) {
+      writeArgument(this, 'defaultValue', value);
+    },
+  },
+  astNode: {
+    enumerable: true,
+    configurable: true,
+    get(this: ArgumentRecord) {
+      return this[argumentState].config.astNode;
+    },
+  },
+};
+
+function makeArgument(config: GraphQLArgumentConfig, name: string, owner: string): GraphQLArgument {
+  const argument = {
     name,
     type: config.type,
     description: config.description,
-    get default() {
-      return config.default;
-    },
-    set default(value) {
-      Object.defineProperty(this, 'default', {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    },
-    get defaultValue() {
-      return config.defaultValue;
-    },
-    set defaultValue(value) {
-      Object.defineProperty(this, 'defaultValue', {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    },
     deprecationReason: config.deprecationReason,
     extensions: config.extensions ?? Object.create(null),
-    get astNode() {
-      return config.astNode;
-    },
   };
+  Object.defineProperty(argument, argumentState, { value: { config, owner } });
+  return Object.defineProperties(argument, argumentAccessors) as GraphQLArgument;
+}
+
+function makeArguments(
+  args: GraphQLFieldConfigArgumentMap | undefined,
+  owner: string,
+  name: string,
+) {
+  if (!args) return [];
+  return Object.entries(args).map(([key, arg]) => makeArgument(arg, key, owner + '.' + name));
 }
 
 /** The return type, arguments and resolvers of an output field. */
@@ -202,12 +304,13 @@ function makeMembers<T, U>(
 
 function makeFields<TSource, TContext>(
   fields: GraphQLFieldConfigMap<TSource, TContext>,
+  owner: string,
 ): GraphQLFieldMap<TSource, TContext> {
   return makeMembers(fields, (config, name) => ({
     name,
     type: config.type,
     description: config.description,
-    args: Object.values(mapEntries(config.args ?? {}, makeArgument)),
+    args: makeArguments(config.args, owner, name),
     resolve: config.resolve,
     subscribe: config.subscribe,
     deprecationReason: config.deprecationReason,
@@ -252,7 +355,7 @@ export class GraphQLObjectType<TSource = any, TContext = any> extends Named<
   }
 
   getFields(): GraphQLFieldMap<TSource, TContext> {
-    return (this[members] ??= makeFields(evaluate(this.config.fields)));
+    return (this[members] ??= makeFields(evaluate(this.config.fields), this.name));
   }
   getInterfaces(): readonly GraphQLInterfaceType[] {
     return (this.#interfaces ??= evaluate(this.config.interfaces ?? []));
@@ -293,7 +396,7 @@ export class GraphQLInterfaceType<TSource = any, TContext = any> extends Named<
   }
 
   getFields(): GraphQLFieldMap<TSource, TContext> {
-    return (this[members] ??= makeFields(evaluate(this.config.fields)));
+    return (this[members] ??= makeFields(evaluate(this.config.fields), this.name));
   }
   getInterfaces(): readonly GraphQLInterfaceType[] {
     return (this.#interfaces ??= evaluate(this.config.interfaces ?? []));
@@ -370,7 +473,9 @@ export class GraphQLInputObjectType extends Named<
   }
 
   getFields(): GraphQLInputFieldMap {
-    return (this[members] ??= makeMembers(evaluate(this.config.fields), makeArgument));
+    return (this[members] ??= makeMembers(evaluate(this.config.fields), (config, name) =>
+      makeArgument(config, name, this.name),
+    ));
   }
 
   toConfig() {
@@ -583,6 +688,7 @@ function typeString(type: GraphQLType): string {
 
 /** A list whose items have the given type. */
 export class GraphQLList<T extends GraphQLType> {
+  declare private readonly wrapper: void;
   constructor(readonly ofType: T) {}
   toString(): string {
     return typeString(this);
@@ -594,6 +700,7 @@ export class GraphQLList<T extends GraphQLType> {
 
 /** A type wrapper that excludes `null`. */
 export class GraphQLNonNull<T extends GraphQLNullableType> {
+  declare private readonly wrapper: void;
   constructor(readonly ofType: T) {
     if (isNonNullType(ofType)) throw new TypeError('A non-null type cannot wrap a non-null type.');
   }
@@ -713,8 +820,11 @@ export function getNamedType(type: Maybe<GraphQLType>): GraphQLNamedType | undef
 }
 
 /** Removes the outer non-null wrapper, if present. */
-export function getNullableType(type: GraphQLType): GraphQLNullableType;
-export function getNullableType(type: Maybe<GraphQLType>): GraphQLNullableType | undefined;
+export function getNullableType<T extends GraphQLNullableType>(type: T): T;
+export function getNullableType<T extends GraphQLNullableType>(type: T | GraphQLNonNull<T>): T;
+export function getNullableType<T extends Maybe<GraphQLType>>(
+  type: T,
+): T extends GraphQLNonNull<infer U> ? U : T extends GraphQLType ? T : undefined;
 export function getNullableType(type: Maybe<GraphQLType>): GraphQLNullableType | undefined {
   return isNonNullType(type) ? type.ofType : (type ?? undefined);
 }
@@ -788,7 +898,11 @@ export class GraphQLDirective extends Named<DirectiveDefinitionNode, DirectiveEx
   }
 
   get args() {
-    return (this[members] ??= Object.values(makeMembers(this.config.args ?? {}, makeArgument)));
+    return (this[members] ??= Object.values(
+      makeMembers(this.config.args ?? {}, (config, name) =>
+        makeArgument(config, name, '@' + this.name),
+      ),
+    ));
   }
   override toString(): string {
     return '@' + this.name;

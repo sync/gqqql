@@ -146,7 +146,10 @@ row-name regular expression. Use `GQQQL_SCAN_CHECK=1` for untimed assertions.
 Set `GQQQL_SCAN_WINDOWS` and `GQQQL_SCAN_MS` identically across revisions.
 The samples are nanoseconds per call averaged over each window. Prepare fresh
 documents and prime recipe admission outside that window. Measure parsing
-and cached reuse separately. The timeout suite uses the same staged inputs
+and cached reuse separately. Use the `'^defaults/'` filter to compare
+explicit inputs and prepared shim defaults over one and 128 parents.
+Keep the list length fixed and read the final item in the resolver.
+The timeout suite uses the same staged inputs
 for empty, disjoint and overlapping invalidations and ordinary completion.
 
 [Direct scoreboard](../bench/scoreboard-direct.mjs) fresh rows charge parsing,

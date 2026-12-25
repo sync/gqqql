@@ -62,16 +62,15 @@ limits and error masking. A resolver error can expose its message to clients.
 | Schemas | Type classes directly hold configuration and resolvers | Field resolvers are writable. The underlying native schema is read-only. With or without SDL, the shim exposes applied directives and required AST properties such as field and input types. Optional members can be absent. Caller-supplied AST nodes retain their identity. Structural AST rewriting, `mapSchema`, merging and stitching are unsupported. |
 | Execution | The executor passes resolver metadata as data properties on `info`. | The shim passes `(source, args, context, info)` with the original context. Spreading `info` reads its [lazy properties](https://github.com/kitten/gqqql/blob/main/llp/0011-graphql-js-shim.guide.md#lazy-resolver-info). Native resolvers use a [different field interface](https://github.com/kitten/gqqql/blob/main/llp/0009-execution.guide.md#per-object-resolver-info). |
 | Scalar errors | Custom scalars can throw a `GraphQLError` with public metadata. | Literal validation preserves the error. Variable and output conversion copy explicit extensions, bound the public message to a 1,024-code-unit prefix plus a truncation marker and preserve the thrown error as `originalError` and `cause`. Engine paths and coordinates take precedence. Variable failures without a code receive `BAD_USER_INPUT` during execution. Other variable and serialization exceptions retain generic diagnostics. |
+| Large numeric ID defaults | Prints exponent-form numbers as bare tokens | Quotes exponent spellings such as `"1e+21"` so the printed ID stays valid when parsed again. |
 | Execution options | Supports a variable coercion error limit | Execution reports the first variable failure and offers three opt-in [execution limits](#execution-limits). |
-| Returned errors | Returning an `Error` fails its field or list item. Subscription setup errors include the root response key in the path. | The shim preserves the returned error as `originalError` and skips descendant callbacks. Subscription setup errors omit `path`. Native execution treats returned errors as ordinary values. See [returned error tests](https://github.com/kitten/gqqql/blob/main/packages/graphql-js/src/__tests__/execution.returned-errors.test.ts). |
+| Returned errors | Returning an `Error` fails its field or list item. | The shim preserves the returned error as `originalError` and skips descendant callbacks. Native execution treats returned errors as ordinary values. See [returned error tests](https://github.com/kitten/gqqql/blob/main/packages/graphql-js/src/__tests__/execution.returned-errors.test.ts). |
 | Writable field resolver hooks | Read when resolving each field position | The shim [reads the hooks at the start of execution](https://github.com/kitten/gqqql/blob/main/llp/0011-graphql-js-shim.guide.md#resolver-routing-by-coordinate). Changes during a request apply to later executions. |
-| Null variable in `@include` or `@skip` | Coercing a null variable for `@include(if:)` or `@skip(if:)` raises an execution error, even when a non-null variable default makes the use valid. | Field collection reads the coerced variable directly. Null excludes the selection for `@include` and keeps it for `@skip`. See [LLP 0009](https://github.com/kitten/gqqql/blob/main/llp/0009-execution.guide.md#field-plans). |
 | Async iterable list results | Ordinary `execute` can consume an async iterable for a list field. | Ordinary `execute` supports synchronous iterables for list fields. The incremental executor accepts async iterables, including streamed enum values and objects with `isTypeOf`. |
 | Validation | Standard rule visitors and custom rules use the GraphQL.js traversal | Built-in checks use gqqql validation. Custom visitors receive the shim’s `ValidationContext` and `TypeInfo`. With default options, the shim can reuse successful checks for the same parsed document, schema and rules. Visitors combined with `visitInParallel` run on every call. |
 | Extra validation rule errors | Extra and specified rule errors are interleaved in document traversal order. | The shim reports specified rule errors first. With `maxErrors`, [different errors can reach the caller](https://github.com/kitten/gqqql/blob/main/packages/graphql-js/src/__tests__/index.test.ts). |
 | Directive and alias-conflict errors below a leaf | The alias conflict comes first. | The unknown directive comes first. With [`maxErrors: 2`](https://github.com/kitten/gqqql/blob/main/packages/graphql-js/src/__tests__/index.test.ts), the first two errors concern the leaf and the unknown directive. |
 | Field merge work budget | `OverlappingFieldsCanBeMergedRule` ends validation with `Validation aborted.` after a bounded amount of merge work. Errors reported earlier in its traversal are kept. | `validate` returns `Validation aborted.` alone when the native merge work budget is exhausted. Calling the rule directly throws. Reusing a large fragment can exceed the [field merge budget](https://github.com/kitten/gqqql/blob/main/llp/0011-graphql-js-shim.guide.md#field-merge-budget) even when [GraphQL.js accepts it](https://github.com/kitten/gqqql/blob/main/packages/graphql-js/src/__tests__/validation.merge-budget.test.ts). |
-| Split subscription execution | Provides separate functions to open a subscription source and execute an event. | [`subscribe`](https://github.com/kitten/gqqql/blob/main/llp/0011-graphql-js-shim.guide.md#subscription-boundary) opens the source and executes each event. The shim exposes no separate entry points for those steps. |
 | Incremental delivery | GraphQL.js exposes current and legacy incremental APIs | `experimentalExecuteIncrementally` adapts the current format. The shim has no legacy incremental API. Validation checks `@defer` and `@stream` on every schema without enabling delivery. It reports a subscription root violation once. Ordinary coercion handles mistyped label and condition literals. Below the subscription root, `if: null` disables a directive with a nullable condition. GraphQL.js rejects that value. |
 | Feature profiles | GraphQL.js exposes standalone fragment argument and incremental entry points. | The standalone shim supports fragment arguments and incremental execution. A wrapped runtime schema retains its [feature settings](https://github.com/kitten/gqqql/blob/main/llp/0017-feature-profiles.guide.md#profile-boundaries). |
 | Exports and identity | GraphQL.js ships its full public surface and internal module layout | The [export map](https://github.com/kitten/gqqql/blob/main/packages/graphql-js/package.json) lists all supported import paths. Other paths fail to resolve. |
@@ -294,6 +293,44 @@ execution ceilings and first-error coercion behavior.
 Setup errors return a single result. Otherwise each event produces one
 result. Call `return()` on the generator when the client disconnects.
 
+### `validateSubscriptionArgs(args: ExecutionArgs): readonly GraphQLError[] | ValidatedSubscriptionArgs`
+
+After document validation, prepare a subscription once. Invalid schemas
+throw before input coercion. Selection and
+coercion failures return errors. Selecting a query or mutation throws a
+`GraphQLError`. Preparation checks for one non-meta root field.
+
+### `createSourceEventStream(args: ValidatedSubscriptionArgs): PromiseOrValue<AsyncIterable<unknown> | ExecutionResult>`
+
+Open the raw source with the original context. Setup failures return
+errors. Aborting during setup returns an error and closes a late source.
+Once the source is returned, the caller owns iteration, ordering and cleanup.
+
+### `executeSubscriptionEvent(args: ValidatedSubscriptionArgs): PromiseOrValue<ExecutionResult>`
+
+Run one event independently. Spread the prepared arguments to pass a fresh
+context and the event as the root. Each call has its own execution limits.
+With `subscribe`, the original context serves every event.
+
+Both subscription APIs support `@experimental_disableErrorPropagation` on
+the operation. Declare the directive on `SUBSCRIPTION` in the schema before
+validation. With this opt-in, a non-null error sets only the failing field
+or list item to null and preserves its error path. Other operations retain
+standard error propagation.
+
+```ts
+async function deliver(request: ExecutionArgs) {
+  const args = validateSubscriptionArgs(request);
+  if (!('schema' in args)) return { errors: args };
+  const source = await createSourceEventStream(args);
+  if (!(Symbol.asyncIterator in source)) return source;
+  for await (const rootValue of source) {
+    const contextValue = { loaders: makeLoaders() };
+    await send(await executeSubscriptionEvent({ ...args, rootValue, contextValue }));
+  }
+}
+```
+
 ### `experimentalExecuteIncrementally(args: ExecutionArgs): PromiseOrValue<ExecutionResult | ExperimentalIncrementalExecutionResults>`
 
 For incremental delivery, read the first payload from `initialResult` and
@@ -377,6 +414,12 @@ An operation result with errors in their serialized form.
 
 Execution inputs with the selected operation, fragments and coerced variables.
 
+### `interface ValidatedSubscriptionArgs`
+
+Prepared subscription inputs. Preserve the schema, document, operation,
+operation name and `variableValues` object when spreading the arguments.
+Prepare again to change the operation or its inputs.
+
 ### `defaultTypeResolver: GraphQLTypeResolver<unknown, unknown>`
 
 Resolves an interface or union using `__typename` or `isTypeOf`.
@@ -425,6 +468,8 @@ Resolves a type reference against a schema, including list and non-null wrappers
 ### `valueFromAST(node: ValueNode | null | undefined, type: GraphQLInputType, variables?: ObjMap | null): unknown`
 
 Coerces a value node to an input type using the supplied variables.
+This legacy utility reads only `defaultValue` for omitted input fields.
+Use `getArgumentValues` or `getDirectiveValues` for v17 argument defaults.
 
 ### `valueFromASTUntyped(node: ValueNode, variables?: Readonly<Record<string, unknown>> | null): unknown`
 
@@ -979,9 +1024,16 @@ When both spellings are present, `coerceInputValue` takes precedence over
 
 Unwraps lists and non-null types. A null or undefined input returns `undefined`.
 
-### `getNullableType(type: GraphQLType): GraphQLNullableType` · `getNullableType(type: Maybe<GraphQLType>): GraphQLNullableType | undefined`
+### `getNullableType<T extends GraphQLNullableType>(type: T): T`
+### `getNullableType<T extends GraphQLNullableType>(type: T | GraphQLNonNull<T>): T`
+### `getNullableType<T extends Maybe<GraphQLType>>(type: T): T extends GraphQLNonNull<infer U> ? U : T extends GraphQLType ? T : undefined`
 
-Removes an outer non-null wrapper if present. A null or undefined input returns `undefined`.
+Removes only the outer non-null wrapper. You can pass the nullable type
+explicitly, as in `getNullableType<typeof GraphQLString>(new GraphQLNonNull(GraphQLString))`,
+or let TypeScript infer it. An input type stays an input type,
+and an output type stays an output type. For example, `[ID!]!` becomes
+`[ID!]`, while `[ID!]` stays unchanged. Passing `null` or `undefined` returns
+`undefined`.
 
 ### `isAbstractType: (type: unknown) => type is GraphQLAbstractType`
 
@@ -1082,7 +1134,38 @@ On a union, select member fields inside fragments. You can select
 ### `type GraphQLDefaultInput`
 
 For a default of ten, supply either `{ value: 10 }` or
-`{ literal: parseConstValue("10") }`.
+`{ literal: parseConstValue("10") }`. Use external input for `default.value`.
+For example, if the enum name `DARK` maps to `7`, write
+`default: { value: "DARK" }`. Legacy `defaultValue` takes the internal
+value `7`. If both are present, `default` takes precedence. Both argument
+helpers apply defaults when an argument or its variable is absent.
+Set programmatic defaults before the schema is first validated, printed
+or executed. Rebuild the schema after changing a projected type config.
+Helpers and resolvers share the coerced object or list for each programmatic
+default while its nested defaults and enum mappings remain stable. Treat
+shared inputs as read-only. A repeatable iterable used in two positions
+is consumed separately at each position. Retrying a schema projection
+reuses the items or the iteration error at that position. An external
+Int or Float default can be a bigint if conversion is exact and the
+result is in range.
+Legacy objects and lists reach the resolver by identity. The shim does
+not fill omitted fields or convert enum members again. Invalid defaults
+in the helpers throw a `GraphQLError` identifying the argument.
+With `assumeValid: true`, execution reports a rejected external default
+when a field needs it. Supplying the argument bypasses its default.
+Sorting retains this option. Pass it again when extending the schema.
+For nullable arguments, `default: { value: undefined }` supplies null.
+An undefined member of an input object is omitted. An undefined item
+in a nullable-item list occupies its position as null. For legacy
+`defaultValue`, printing omits undefined object members and list entries
+while resolvers receive the original object or list.
+A custom scalar hook can return null for a non-null schema default with
+a non-null input, as in GraphQL.js 17.1. Explicit inputs and OneOf members
+still undergo non-null checks. A OneOf variable whose selected enum maps
+to null fails the request before any resolver runs, even on a skipped field.
+Custom scalar defaults can be used even when printing fails. Supply
+`valueToLiteral` for external inputs that have no GraphQL literal form.
+Printing a legacy scalar `defaultValue` uses `coerceOutputValue` instead.
 
 ### `interface GraphQLDirectiveConfig`
 ### `interface GraphQLEnumTypeConfig`

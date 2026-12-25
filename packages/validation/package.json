@@ -1,6 +1,6 @@
 {
   "name": "@gqqql/validation",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Native GraphQL executable-document validation and custom rule traversal",
   "license": "MIT",
   "type": "module",
