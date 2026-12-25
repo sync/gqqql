@@ -3564,12 +3564,10 @@ describe('incremental directive and pending ceilings', () => {
       variables: { n: null },
     });
     expect(oneOfNull.result).toEqual({
-      data: { oneOf: null },
       errors: [
         {
-          message: 'Expected exactly one non-null field of OneOf input "Choice".',
-          path: ['oneOf'],
-          extensions: { inputPath: ['p', 'a'], coordinate: 'Query.oneOf' },
+          message: 'Variable $n is not compatible with its input position.',
+          extensions: { coordinate: 'Choice.a' },
         },
       ],
     });

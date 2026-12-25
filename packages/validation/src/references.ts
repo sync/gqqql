@@ -459,7 +459,7 @@ function allowed(
   const actual = variable.type;
   const expected = position.type;
   if (actual.kind !== Kind.NonNullType && (expected.kind === Kind.NonNullType || position.oneOf)) {
-    if (mode === 'strict') return false;
+    if (mode === 'strict' || position.oneOf) return false;
     if (
       (variable.defaultValue === null || variable.defaultValue.kind === Kind.Null) &&
       position.defaultValue === null

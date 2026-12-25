@@ -32,8 +32,8 @@ const validationReadings = {
   'FragmentSpreadIsPossible-22': false,
   'FragmentSpreadIsPossible-23': false,
   'FragmentSpreadIsPossible-36': false,
-  'AllVariableUsagesAreAllowed-valid-30': true,
-  'AllVariableUsagesAreAllowed-valid-64': true,
+  'AllVariableUsagesAreAllowed-valid-30': false,
+  'AllVariableUsagesAreAllowed-valid-64': false,
 };
 
 it.each(validation.vectors.filter(vector => vector.unspecified))(
