@@ -3,4 +3,4 @@
 "@gqqql/values": patch
 ---
 
-Defer fragments that select fields their parent or another fragment also selects. Each shared field runs once and arrives no later than the first fragment selecting it that succeeds. A failed fragment or stream no longer completes its siblings without their data. A fragment deferred in each list row that also selects a field of the row now runs once per row, as one without such a field already did, so its batch resolvers and loaders get one row per call. Defer around the list to keep them batched
+Keep a failed `@defer` fragment or `@stream` from completing its siblings without their data. Run each field that fragments share once, and deliver it no later than the first fragment selecting it that succeeds. A deferred fragment around a list calls batch resolvers and loaders once for all rows. The overlapping fragments of an object arrive with their parent when there are 64 or more of them or when `maxPending` has no room for all of them
