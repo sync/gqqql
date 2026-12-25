@@ -97,7 +97,7 @@ if (Symbol.asyncIterator in result) {
 
 The number after `fork` counts releases on the same upstream version.
 
-- The next release adds `sourceCleanup`.
+- `0.1.1-fork.2` adds `sourceCleanup`.
 - `0.1.1-fork.1` takes in gqqql 0.1.1, except for its `@defer` change.
 - `0.1.0-fork.3` fails on a null condition also when a resolver has read the selection
   first, and makes `ownedArguments` cheaper.
