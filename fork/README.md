@@ -2,8 +2,12 @@
 
 This is a fork of [gqqql](https://github.com/kitten/gqqql), a GraphQL engine for
 TypeScript by [Phil Pluckthun](https://github.com/kitten). It carries changes that
-upstream has not released. Unless you need one of the differences below, use the
-[`@gqqql/*` packages](https://github.com/kitten/gqqql#packages).
+upstream does not have.
+
+**This fork is being retired. Use the
+[`@gqqql/*` packages](https://github.com/kitten/gqqql#packages).** gqqql 0.1.2 has the
+fixes that upstream wanted. The remaining differences are deliberate choices upstream,
+and no new versions of this package are planned.
 
 Report problems with this package to
 [sync/gqqql](https://github.com/sync/gqqql/issues), not upstream.
@@ -16,7 +20,7 @@ Report problems with this package to
   version, which it had first. Each shared field still runs once. Patches can come in
   a different order and be split differently.
 - **Failed fragments and streams.** One that fails no longer completes its
-  siblings without their data
+  siblings without their data. Upstream drops them on purpose
   ([#26](https://github.com/kitten/gqqql/issues/26)). At a deadline, each unfinished
   fragment or stream reports its own timeout. A nullable field that several still
   wait for reports it once.
@@ -27,8 +31,8 @@ Report problems with this package to
   there are 64 or more of them or when `maxPending` has no room for all of them.
   gqqql 0.1.1 has no limit of 64 and still defers the ones that fit.
 - **Null conditions.** A variable that supplies null for the `if` of `@skip` or
-  `@include` fails the selection set that holds it. In gqqql 0.1.1 a null counts as
-  false ([#28](https://github.com/kitten/gqqql/issues/28)).
+  `@include` fails the selection set that holds it. gqqql counts a null as
+  false on purpose ([#28](https://github.com/kitten/gqqql/issues/28)).
 - **OneOf variables.** Validation refuses a nullable variable in a `@oneOf` field,
   also when it has a default.
 - **Own arguments.** Rows of a list share one arguments object, as in gqqql 0.1.1.
